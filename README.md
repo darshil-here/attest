@@ -37,7 +37,7 @@ Most search agents just pass the raw chat history back into the prompt and hope 
 
 - **Saves facts separately from chat:** Messages are logged by date, while extracted facts (like prices or specs) are stored in their own table with the value, source URL, and date. When a fact updates, the old version is kept instead of overwritten, so you never lose history.
 - **Compares changes in code, not in the prompt:** When you ask *"has it changed?"*, the app fetches the saved facts from that date, runs a fresh search, and compares the old and new values in code. The LLM only writes the reply, the code decides whether something actually changed.
-- **Built-in fact checks:** Before returning an answer with a table or several figures, the app verifies them against the cited pages and rewrites anything it can't trace back to a source. Because these checks are tested code rather than prompt rules, they behave the same way every time.
+- **Built-in fact checks:** Before returning an answer with a table, a citation, or any real number, the app fetches the cited pages and checks each claim against a verbatim quote from the page. A claim the page does not support is dropped, and a table cell becomes "Not stated". Because these checks are tested code rather than prompt rules, they behave the same way every time.
 
 ## Commands
 
@@ -45,7 +45,7 @@ Most search agents just pass the raw chat history back into the prompt and hope 
 | --- | --- |
 | `npm run dev` | Web chat at <http://localhost:3000> |
 | `npm test` | Offline tests, no network or keys |
-| `npm run eval` | The 18 acceptance cases with a stubbed model |
+| `npm run eval` | The 24 acceptance cases with a stubbed model |
 | `npm run db:reset` | Clear the local database and start clean |
 
 ## Configuration
@@ -67,7 +67,7 @@ Everything else has working defaults and can be left alone.
   - `notebook.ts` : Builds memory
   - `recheck.ts` : Compares facts
   - `server.ts` : Serves the web chat
-- `test/` : 215 offline tests
-- `eval/` : The 18 acceptance cases and how to run them
+- `test/` : 237 offline tests
+- `eval/` : The 24 acceptance cases and how to run them
 - `web/` : HTML, CSS, and JS for the chat (no build step)
 - `data/`, `traces/` : Runtime output (gitignored)

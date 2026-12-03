@@ -1,151 +1,87 @@
 # Design
 
-I built a chat agent with one tool, web search, and a memory that can answer
-questions about time: "what did I ask on 3 November", "has that price changed".
-The brief said the best architecture wins, so most of the work went into what
-happens between model calls, not into the interface.
+One persistent chat with two memories: what you said, and what is true.
 
-## The problem behind the search
+Most chat agents keep the first and guess at the second. This one stores both in separate SQLite tables, with each fact saved alongside its date and source, so "what did I ask on 3 November?" and "has that price changed?" are answered from the database, not from the model's memory.
 
-Search is the easy part. Tavily returns pages and the model writes a paragraph.
+## The problem
 
-The hard part is that a chat agent forgets, and the usual fix, pasting the whole
-transcript into the prompt, fails the moment someone asks about a specific day.
-It also gives the model no way to tell a fact it saw last week from one it saw
-last year.
+Search already works: Tavily returns pages and the model writes a paragraph. Memory over time is what breaks.
 
-So I split memory in two. Turns are the transcript: who said what, when, stored
-with a UTC timestamp for ordering and a local date for matching. Claims are
-facts: subject, attribute, value, URL, quote, and a validity interval. A new
-observation closes the old row with `valid_until` and `superseded_by`, then
-inserts a new one. Nothing is overwritten.
+Pasting the transcript into the prompt fails twice. The model cannot index by day, so "what did I ask on 3 November?" becomes a similarity match over a wall of text. And it cannot tell last week's fact from last year's, so it cannot say whether anything changed.
 
-That second table is the design. Once facts have validity intervals, "has it
-changed since then" stops being a prompt trick and becomes a query.
+So I split memory into two tables:
 
-## The turn pipeline
+- **Turns** store the chat history indexed by local date, so "what did I ask on 3 November?" is a direct lookup.
+- **Claims** store extracted facts along with their source URL, quote, and date. When a fact changes, the old entry is marked outdated rather than overwritten.
 
-Every turn is the same four stages, orchestrated by `agent.ts`.
+With history preserved like this, "has it changed since then?" becomes a straightforward database lookup rather than a prompt trick.
 
-1. Recall. Build a notebook from SQLite: the turns for a date you named, or the
-   last few, plus current claims. Cap it at 4 KB and say when turns were
-   dropped.
-2. Route. `detect.ts` decides from the text whether this is a dated re-check.
-   No classifier call, no extra latency.
-3. Answer. Either the normal loop or the re-check path.
-4. Remember. Extract claims from sourced answers, best effort, never fatal.
+## How one turn runs
 
-The guarded answer is emitted as soon as it is ready. Claim extraction runs
-after it and finishes before `done`, so the reader sees the text without waiting
-for the ledger, and the next turn still sees the fact.
+[![Message Flow](message-flow.svg)](message-flow.svg)
 
-The normal loop gives the model exactly one tool, `web_search`, and five steps.
-Code ranks sources by freshness before the model sees them. If an answer has a
-table, a citation, or any real number, a grounding pass fetches the cited pages.
-The model returns the answer's prose as ordered statements, each with the URL
-and a verbatim quote that supports it. Code verifies only two things: the quote
-is contiguous in the cited text, and the statement's numbers appear in that
-quote. A prose answer is then assembled from the verified statements; there is
-no sentence splitting and no matching rewritten text back onto a draft, which
-is what once lost verified Node.js and Python claims to a paraphrase and an
-"Oct." abbreviation. A table keeps its rendered cells, because the table
-already delimits them; an unsupported cell becomes "Not stated" and the row's
-name in the first column is never touched. Feature attribution — is this number
-about the same thing as the sentence — is left to the model, because encoding
-it in code produced false negatives on live prices.
+Before the model ever sees your message, `notebook.ts` loads the relevant turns (either for the date you asked about or the most recent ones) plus current facts from SQLite, keeping the bundle under 4 KB while always preserving the first question in that window. From there, `detect.ts` checks with simple pattern matching no LLM call, whether you're asking for a dated recheck (a date plus something like "still correct" or "changed since").
 
-Citations are evidence, not decoration. After verification they are removed from
-the prose and table cells and rendered once as a compact Sources line with human
-labels ("Yahoo Finance", not the URL). Publication dates and relative update
-times stay in the trace; the reply names freshness only when it changes the
-answer, in the source's own words. The trace also records every statement with
-its URL, quote and verdict, so the next grounding failure is diagnosable from
-the file rather than inferred.
+- **Normal search (`llm.ts`):** Gives the model one tool (`web_search`) and five steps to answer. Search hits come tagged with publication dates so the model picks fresh sources over stale ones.
+- **Dated recheck (`recheck.ts`):** Not an agent loop at all. It pulls the claims saved on that date, runs two searches per subject (capped at 12), and compares the fresh values against the stored ones in code. The model only writes up the result with tools disabled so it can't burn turns searching, and if that call comes back empty, code prints the diff directly. When a date has no saved facts, it skips the recheck path, tells you there's no record, and asks for the missing context.
 
-The re-check path is deliberately not an agent. It pulls the claims recorded on
-the named date, searches each subject twice (the recorded attribute, then
-changelog or release notes), and compares the fresh values in code. The answer
-call gets no tools. Letting it search again meant it could spend the whole
-budget searching and return nothing. If the call returns no text, code renders
-the diff itself, so a re-check always answers.
+Once the guards check the draft, the server sends the answer to the screen immediately. `claims.ts` runs right after in the background so the user doesn't wait on fact extraction, while still completing before the next turn reads memory. The trace is written across the turn and saved at the end.
 
-If the named date has no claims, the pipeline does not pretend to re-check. It
-falls through to the normal path, which says there is no record for that date
-and asks for the missing detail. A new user hits this on the brief's own
-examples, so it has to be right.
+## Getting it right
 
-## Why a pipeline and not an autonomous agent
+### Evidence-only verification (`support.ts`)
 
-An autonomous loop is more fun to demo and worse to reason about. I wanted the
-control flow readable in one file: recall, route, answer, remember. The model
-decides what to search. It does not decide whether to think, how much memory to
-load, or whether a value is supported.
+If a draft contains a table, citation, or real number, the server fetches the cited pages and breaks the draft into ordered statements, each tied to a URL and a verbatim quote. `support.ts` checks two things: the quote exists verbatim on that page, and every number in the statement shows up in the quote.
 
-The same reason put the guards in functions instead of the system prompt.
-`support.ts` checks a claim's verbatim quote and numeric presence.
-`unverified.ts` rewrites a sentence that presents an unverified value as current.
-`calibration.ts` hedges absolute claims no source supports. `scope.ts` removes
-sentences about concepts the user did not ask about. Prompts drift. Functions
-have tests.
+From there, the reply is assembled strictly from verified statements so minor paraphrasing (like "Oct." for "October") doesn't falsely reject a supported fact. Unsupported statements are dropped, unsupported table cells become `"Not stated"` (without touching row names), and inline URLs are moved into a compact **Sources** line.
 
-## Three failures behind the guards
+Matching a number to the exact product or feature it describes stays with the model; coding that check produced too many false negatives on live prices.
 
-- A re-check once recorded `unchanged` for "latest stable" because extraction
-  had collapsed it into "latest LTS" and the fresh source only described LTS.
-  `claims.ts` now anchors the attribute to the question, and `recheck.ts`
-  downgrades a mismatched attribute to `not_found`.
-- A re-check once presented a recorded $19/month as the current price with no
-  retrieved source behind it. `enforceValueInSources` drops a value no source
-  states, and `unverified.ts` rewrites only the sentences that assert it as
-  current.
-- A re-check once spent its whole answer budget on more searches and returned an
-  empty answer with exit code 0. The answer call now gets no tools, and if it
-  still returns nothing, code renders the per-subject diff.
+### Post-processing guards
 
-Each one was a wrong answer a judge caught, and each is now a guard with a test.
+- **`unverified.ts`:** Stops old stored values from being stated as current without a confirming source.
+- **`calibration.ts`:** Hedges absolute claims like "forever free".
+- **`scope.ts`:** Trims off-topic sentences you didn't ask for.
 
-## Timezones
+Every guard exists because the model got it wrong first: a recheck called "latest stable" unchanged after collapsing it to "latest LTS", another stated an old `$19/month` as today's price with no source, and one spent its full budget only to return an empty reply with exit code `0`. Each of those is a test now.
 
-This one is small and easy to get wrong. If I stored only UTC, "what did I ask
-on 3 November" would be wrong for five and a half hours a day in IST. So every
-turn and claim stores `created_at` for ordering and `local_date` for matching,
-and all date parsing goes through `USER_TZ`. The cost is one extra column. The
-alternative is a bug that only appears at 5:30am.
+## Good to talk to
+
+Accuracy doesn't matter if the reply reads like a wall of disclaimers. `scope.ts` keeps answers tight to what was actually asked, `calibration.ts` tones down overconfident wording without hedging everything, and inline URLs are collapsed into a clean **Sources** line. When a dated lookup has no saved record, the agent says so plainly and asks for the missing context instead of guessing.
+
+## Latency and responsiveness
+
+Because verification fetches cited pages and runs a critic pass, a fully verified answer isn't instant. Instead of cutting checks to chase speed, the app bounds every step (no routing LLM, capped SQLite reads, max 5 search steps / 12 recheck searches) and skips page fetches entirely when a reply has no checkable claims.
+
+Timings measured on my machine:
+
+- **~100 ms** — First status event reaches the browser, so the UI never feels stuck.
+- **~2 s** — No-record reply (no search or verification needed).
+- **~19 s** — Sourced, verified answer (search + page fetches + critic pass).
+- **~3 s (post-reply)** — Claim extraction runs *after* the answer is already on screen.
+
+**Why answers aren't token-streamed:** The guards rewrite or drop sentences after the model finishes generating. Streaming raw tokens would show text that gets edited out a second later, so the UI streams live status updates and renders the final answer once it clears verification.
 
 ## What I rejected
 
-**The whole transcript in the prompt.** Unbounded tokens, a slower first step,
-and still no clean answer to a date question.
+- **Full chat history in the prompt:** Unbounded token growth and no reliable way to answer questions about a specific day.
+- **A memory tool:** Breaks the one-tool constraint and lets the model decide whether to check memory. Running recall in code before the model sees the prompt guarantees it never gets skipped.
+- **Agent frameworks (LangChain, CrewAI):** They hide the memory model, staleness logic, and failure behavior behind abstractions, the exact parts that matter most here.
+- **Embeddings for recall:** These queries are about dates and subjects, not semantic similarity. SQL is exact and easy to debug; I'd only add vector search if evals showed failures on paraphrased queries, and they haven't.
+- **Multiple chat sessions:** One persistent chat forces the memory to actually hold up. Separate sessions just let the app forget and blame the user.
 
-**A memory tool.** It breaks the one-tool rule and turns abstention into a model
-guess. Recall is a pre-model step so the model cannot skip it.
+## Weaknesses & another week
 
-**A framework.** LangChain or CrewAI would hide the memory model, the staleness
-logic and the failure behavior. Those are the parts being judged.
+- **Regex routing:** An unusual way of asking *"has this changed?"* can miss the pattern and fall through to normal search. With another week, I'd benchmark a lightweight intent classifier against the regex before replacing it, since the regex costs nothing.
+- **Exact-match entity names:** Entity resolution relies on string matching, so `"Postgres hosting"` and `"Postgres"` become separate subjects and split history. I'd add entity aliases to map related names to one subject.
+- **Verification latency (~19 s):** Fetching cited pages and running the critic pass is the main bottleneck. I'd parallelize page fetches and benchmark a smaller, faster model for the critic pass.
+- **Quote re-attribution:** A valid number can still be withheld if the critic cites the wrong page when another fetched source actually supports it. I'd add cross-source fallback before dropping a claim.
+- **Noisy live evals:** The live judge depends on whatever Tavily returns that day, so the same code can pass and fail different cases between runs (I read the failing case, not the score). I'd pin saved source snapshots so score changes reflect code changes.
 
-**Embeddings for recall.** The questions I need to answer are about dates and
-subjects, not semantic similarity. SQL is exact and debuggable. I would reach
-for vectors only if the eval showed recall failing on paraphrase, and it has
-not.
+## Evaluation
 
-## What is weak
+The acceptance suite lives in `eval/cases.ts` (24 cases, including a regression test for every bug fixed above):
 
-Re-check detection is regex, so it catches the phrasings I tested and misses
-others. Entity resolution is string matching, so "Postgres hosting" and
-"Postgres" can become different subjects. The live judge is noisy: the same code
-has ranged 8–11/12 across sweeps, depending on what Tavily returned that day, so
-it is a sanity check rather than a score. Cold start is honest but unhelpful. If
-you name a date before the conversation has facts, the agent can only ask for the
-context it is missing.
-
-## Another week
-
-I would measure a model-based intent classifier against the regex before adding
-it, since the current path costs nothing. I would add entity aliasing in the
-ledger. I would fix re-attribution, where a correct value is withheld because
-the critic cited the wrong page. And I would pin a source snapshot for the live
-eval, so a score change means a code change and not a different search result.
-
-The acceptance set is `eval/cases.ts`; every bug that became a guard has a
-regression case there. `npm run eval` runs it with stubs and `npm run eval:live`
-runs it through the real model.
+- `npm run eval` — Runs the suite offline with a stubbed model and search.
+- `npm run eval:live` — Runs the suite end-to-end against the real model.
