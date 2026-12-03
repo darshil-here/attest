@@ -1,4 +1,4 @@
-# web-search-agent
+# Attest
 
 A chat agent with one tool, web search, and a memory of facts rather than chat logs. Ask about something from last week, and whether the answer still holds. It answers from its own record instead of guessing.
 

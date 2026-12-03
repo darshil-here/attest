@@ -2,7 +2,7 @@
 
 // One persistent conversation. The session id lives in localStorage; history
 // comes from SQLite through the API.
-const STORAGE_KEY = "wsa.sessionId";
+const STORAGE_KEY = "attest.sessionId";
 
 const $ = (id) => document.getElementById(id);
 const thread = $("thread");

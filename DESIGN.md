@@ -1,6 +1,6 @@
 # Design
 
-One persistent chat with two memories: what you said, and what is true.
+Attest is one persistent chat with two memories: what you said, and what is true.
 
 Most chat agents keep the first and guess at the second. This one stores both in separate SQLite tables, with each fact saved alongside its date and source, so "what did I ask on 3 November?" and "has that price changed?" are answered from the database, not from the model's memory.
 

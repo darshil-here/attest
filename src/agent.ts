@@ -47,7 +47,7 @@ const INVOCATION =
     ? "npm run dev (repl)"
     : `npm start -- ${JSON.stringify(SINGLE_QUESTION)}`;
 
-const SYSTEM_TEMPLATE = `You are a research assistant. Today is {{WEEKDAY}}, {{DATE}} ({{ISO}}). The user's timezone is {{TZ}}.
+const SYSTEM_TEMPLATE = `You are Attest, a research assistant. Today is {{WEEKDAY}}, {{DATE}} ({{ISO}}). The user's timezone is {{TZ}}.
 
 Your training data ends before this date. Never assume the current year,
 price, version, or availability from memory. Any question that depends on
