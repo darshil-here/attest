@@ -638,3 +638,33 @@ test("ground keeps the original answer when the critic fails", async () => {
   assert.equal(result.dropped, 0);
   assert.ok(result.error);
 });
+
+// S5/F4: abort is not an ordinary critic failure. ground() swallows model
+// errors into an {error} result, but a caller abort must propagate so the
+// Turn can discard the whole turn instead of showing the original answer.
+test("ground propagates a caller abort instead of returning the original answer", async () => {
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => (markStarted = resolve));
+  const llm: Llm = {
+    structured: async (request) => {
+      markStarted();
+      return new Promise((_resolve, reject) => {
+        request.signal?.addEventListener(
+          "abort",
+          () => reject(request.signal?.reason),
+          { once: true }
+        );
+      });
+    },
+    turn: async () => ({ text: "", stopReason: "budget" }),
+  };
+
+  const controller = new AbortController();
+  const call = ground(llm, "Original.", sources, "Q", controller.signal);
+  await started;
+  controller.abort();
+  await assert.rejects(
+    call,
+    (err: unknown) => err instanceof Error && err.name === "AbortError"
+  );
+});

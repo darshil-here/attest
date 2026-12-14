@@ -128,12 +128,17 @@ function sanitise(
   return out;
 }
 
-/** One structured-output call. The caller decides whether a failure is fatal. */
+/**
+ * One structured-output call. The caller decides whether a failure is fatal
+ * — except a caller abort, which always propagates (rejects) so an aborted
+ * turn records nothing (S5/D2).
+ */
 export async function extractClaims(
   llm: Llm,
   answer: string,
   sources: SearchResult[],
-  question?: string
+  question?: string,
+  signal?: AbortSignal
 ): Promise<{ claims: ExtractedClaim[]; usage: Usage }> {
   const sourceBlock =
     sources.length === 0
@@ -149,6 +154,7 @@ export async function extractClaims(
     input:
       `USER QUESTION:\n${question ?? "(not supplied)"}\n\n` +
       `ANSWER:\n${answer}\n\nSOURCES:\n${sourceBlock}`,
+    signal,
   });
 
   return { claims: sanitise(data.claims ?? [], sources, question), usage };

@@ -20,8 +20,8 @@
 // fabricated one). Pure-function unit assertions stay in test/.
 import type Database from "better-sqlite3";
 import type { Llm, StructuredRequest, TurnRequest } from "../src/llm.js";
-import type { SearchResult } from "../src/search.js";
-import type { FetchedPage } from "../src/pages.js";
+import type { SearchFn, SearchResult } from "../src/search.js";
+import type { FetchPagesFn, FetchedPage } from "../src/pages.js";
 import type { RunEvent, RunTurn } from "../src/turn.js";
 import {
   claimsBySubject,
@@ -66,8 +66,8 @@ export type TurnOutcome = Awaited<ReturnType<RunTurn>> & { events: RunEvent[] };
 /** Per-run adapter swaps for probes that exercise a second scenario. */
 export type RunTurnOverrides = {
   llm?: Llm;
-  search?: (query: string) => Promise<SearchResult[]>;
-  fetchPages?: (urls: string[]) => Promise<FetchedPage[]>;
+  search?: SearchFn;
+  fetchPages?: FetchPagesFn;
 };
 
 export type ProbeCtx = {
@@ -103,9 +103,9 @@ export type EvalCase = {
   /** Search results for the stub model / re-check, as a list or per query. */
   searchResults?: SearchResult[] | ((query: string) => SearchResult[]);
   /** Override the whole search adapter. */
-  search?: (query: string) => Promise<SearchResult[]>;
+  search?: SearchFn;
   /** Fetched page texts for grounding, as a list or per URL set. */
-  fetchPages?: FetchedPage[] | ((urls: string[]) => Promise<FetchedPage[]>);
+  fetchPages?: FetchedPage[] | FetchPagesFn;
   /** Canned structured data per structured-call name (or a reply builder). */
   structured?: Record<
     string,

@@ -24,6 +24,10 @@ test("the required keys are read and the rest default", () => {
   assert.equal(config.maxRecheckSearches, 12);
   assert.equal(config.maxPageFetches, 6);
   assert.equal(config.port, 3000);
+  // S5/F4 per-call timeout defaults (ms).
+  assert.equal(config.llmTimeoutMs, 120_000);
+  assert.equal(config.searchTimeoutMs, 30_000);
+  assert.equal(config.pageFetchTimeoutMs, 60_000);
 });
 
 test("every optional key overrides its default", () => {
@@ -37,6 +41,9 @@ test("every optional key overrides its default", () => {
     MAX_RECHECK_SEARCHES: "2",
     MAX_PAGE_FETCHES: "3",
     PORT: "8080",
+    LLM_TIMEOUT_MS: "45000",
+    SEARCH_TIMEOUT_MS: "7000",
+    PAGE_FETCH_TIMEOUT_MS: "9000",
   });
 
   assert.equal(config.sessionId, "session-1");
@@ -47,6 +54,23 @@ test("every optional key overrides its default", () => {
   assert.equal(config.maxRecheckSearches, 2);
   assert.equal(config.maxPageFetches, 3);
   assert.equal(config.port, 8080);
+  assert.equal(config.llmTimeoutMs, 45_000);
+  assert.equal(config.searchTimeoutMs, 7_000);
+  assert.equal(config.pageFetchTimeoutMs, 9_000);
+});
+
+test("the timeout bounds must be positive integers (S5)", () => {
+  for (const [name, value] of [
+    ["LLM_TIMEOUT_MS", "0"],
+    ["SEARCH_TIMEOUT_MS", "2.5"],
+    ["PAGE_FETCH_TIMEOUT_MS", "-1"],
+  ] as const) {
+    assert.throws(
+      () => loadConfig({ ...REQUIRED, [name]: value }),
+      new RegExp(name),
+      `${name}=${value} should fail`
+    );
+  }
 });
 
 test("PORT must be an integer in the listen range, never NaN", () => {

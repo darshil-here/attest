@@ -12,8 +12,8 @@ import { join } from "node:path";
 import OpenAI from "openai";
 import type { Llm, StructuredRequest, TurnRequest } from "../src/llm.js";
 import { createLlm } from "../src/llm.js";
-import type { SearchResult } from "../src/search.js";
-import type { FetchedPage } from "../src/pages.js";
+import type { SearchFn, SearchResult } from "../src/search.js";
+import type { FetchPagesFn, FetchedPage } from "../src/pages.js";
 import type { RunEvent } from "../src/turn.js";
 import { openDb, saveClaim, saveTurn } from "../src/db.js";
 import { harness, quietly, stubLlm } from "../test/harness.js";
@@ -72,9 +72,9 @@ function caseLlm(testCase: EvalCase): Llm {
   );
 }
 
-function caseSearch(testCase: EvalCase): (query: string) => Promise<SearchResult[]> {
-  return async (query) => {
-    if (testCase.search) return testCase.search(query);
+function caseSearch(testCase: EvalCase): SearchFn {
+  return async (query, signal) => {
+    if (testCase.search) return testCase.search(query, signal);
     if (typeof testCase.searchResults === "function") {
       return testCase.searchResults(query);
     }
@@ -82,13 +82,11 @@ function caseSearch(testCase: EvalCase): (query: string) => Promise<SearchResult
   };
 }
 
-function caseFetchPages(
-  testCase: EvalCase
-): (urls: string[]) => Promise<FetchedPage[]> {
-  return async (urls) => {
+function caseFetchPages(testCase: EvalCase): FetchPagesFn {
+  return async (urls, signal) => {
     if (!testCase.fetchPages) return [];
     return typeof testCase.fetchPages === "function"
-      ? testCase.fetchPages(urls)
+      ? testCase.fetchPages(urls, signal)
       : testCase.fetchPages;
   };
 }
@@ -128,10 +126,10 @@ export async function runOffline(testCase: EvalCase): Promise<OfflineResult> {
     },
   });
   const wrapSearch =
-    (search: (query: string) => Promise<SearchResult[]>) =>
-    async (query: string): Promise<SearchResult[]> => {
+    (search: SearchFn): SearchFn =>
+    async (query, signal) => {
       searches.push(query);
-      return search(query);
+      return search(query, signal);
     };
 
   const h = harness({

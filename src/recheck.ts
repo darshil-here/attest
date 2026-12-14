@@ -11,7 +11,7 @@ import { attributeTokens, SIBLING_CONCEPTS, sameAttribute } from "./concepts.js"
 import { localDateInTz } from "./dates.js";
 import type { RecheckIntent } from "./detect.js";
 import type { Llm, LlmCall, PromptMessage, StopReason, TurnResult, Usage } from "./llm.js";
-import type { SearchResult } from "./search.js";
+import type { SearchFn, SearchResult } from "./search.js";
 import { clip } from "./text.js";
 import { sourcesSection, stripCitations, urlsIn } from "./sources.js";
 import { guardUnverified } from "./unverified.js";
@@ -312,7 +312,8 @@ function notFound(claim: Claim): FreshValue {
 export async function extractFreshValues(
   llm: Llm,
   claims: Claim[],
-  sources: SearchResult[]
+  sources: SearchResult[],
+  signal?: AbortSignal
 ): Promise<{ fresh: FreshValue[]; usage: Usage }> {
   const sourceBlock =
     sources.length === 0
@@ -335,6 +336,7 @@ export async function extractFreshValues(
     schema: FRESH_SCHEMA,
     instructions: EXTRACT_FRESH_INSTRUCTIONS,
     input: `CLAIMS:\n${claimBlock}\n\nFRESH SOURCES:\n${sourceBlock}`,
+    signal,
   });
 
   const allowed = new Map(
@@ -693,8 +695,12 @@ export async function recheck(args: {
   now: Date;
   llm: Llm;
   instructions: string;
-  search: (query: string) => Promise<SearchResult[]>;
+  search: SearchFn;
   maxSearches: number;
+  /** The caller's abort signal, threaded to every search and model call.
+   * Aborting rejects the re-check before any ledger write-back (S5/D2):
+   * an abort is never counted as a failed search or a failed extraction. */
+  signal?: AbortSignal;
   /** Turn recall from the ordinary path, for compound questions that also ask
    * what was said on the named date. */
   notebookText?: string;
@@ -738,13 +744,17 @@ export async function recheck(args: {
       try {
         return {
           ok: true as const,
-          results: (await search(query)).slice(0, limit),
+          results: (await search(query, args.signal)).slice(0, limit),
         };
-      } catch {
+      } catch (err) {
+        // S5: a caller abort is not a failed search — reject the whole
+        // re-check now instead of carrying on to extraction/write-back.
+        if (args.signal?.aborted) throw err;
         return { ok: false as const, results: [] as SearchResult[] };
       }
     })
   );
+  args.signal?.throwIfAborted();
 
   const sources: SearchResult[] = [];
   const seen = new Set<string>();
@@ -785,7 +795,7 @@ export async function recheck(args: {
   let extractionFailed = false;
 
   try {
-    const extracted = await extractFreshValues(llm, claims, sources);
+    const extracted = await extractFreshValues(llm, claims, sources, args.signal);
     fresh = extracted.fresh;
     llmCalls.push({
       label: "extract",
@@ -794,6 +804,7 @@ export async function recheck(args: {
       usage: extracted.usage,
     });
   } catch (err) {
+    if (args.signal?.aborted) throw err;
     errors.extraction = message(err);
     fresh = claims.map(notFound);
     extractionFailed = true;
@@ -826,15 +837,21 @@ export async function recheck(args: {
       // (the brief-1 live failure), so the answer is written from the diff only.
       maxSteps: 1,
       useTools: false,
+      signal: args.signal,
       onEvent: (event) => {
         if (event.type === "llm") llmCalls.push(event.call);
         if (event.type === "tool") usedSearch = true;
       },
     });
   } catch (err) {
+    if (args.signal?.aborted) throw err;
     errors.answer = `${message(err)}; the re-check diff was rendered in code`;
     turn = { text: "", stopReason: "budget" };
   }
+
+  // S5/D2: never write verifications for a turn the caller just aborted,
+  // however the abort raced with the calls above.
+  args.signal?.throwIfAborted();
 
   // Best-effort, same principle as claims.ts: a ledger failure is reported in
   // the trace, never thrown to the user.

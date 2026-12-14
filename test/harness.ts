@@ -33,14 +33,35 @@ export function stubLlm(
   structured?: (request: StructuredRequest) => Promise<unknown> | unknown
 ): Llm {
   return {
-    structured: async <T>(request: StructuredRequest) => ({
-      data: (structured
-        ? await structured(request)
-        : { claims: [] }) as T,
-      usage: NO_USAGE,
-    }),
-    turn,
+    // Like the real adapters, a stub called with an already-aborted signal
+    // rejects instead of doing work nobody is waiting for any more.
+    structured: async <T>(request: StructuredRequest) => {
+      request.signal?.throwIfAborted();
+      return {
+        data: (structured
+          ? await structured(request)
+          : { claims: [] }) as T,
+        usage: NO_USAGE,
+      };
+    },
+    turn: async (request: TurnRequest) => {
+      request.signal?.throwIfAborted();
+      return turn(request);
+    },
   };
+}
+
+/** A promise that never settles until `signal` aborts, then rejects with its
+ * reason — the hung-adapter shape the abort tests need. */
+export function untilAborted<T = never>(signal?: AbortSignal | null): Promise<T> {
+  return new Promise<T>((_resolve, reject) => {
+    if (!signal) return;
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
 }
 
 /** Run a turn without the Tracer narrating every step to the test output. */

@@ -5,11 +5,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { appendTurn, recentTurns } from "../src/db.js";
-import type { Llm, StructuredRequest, TurnRequest } from "../src/llm.js";
+import type OpenAI from "openai";
+import { appendTurn, openClaims, recentTurns } from "../src/db.js";
+import { createLlm, type Llm, type StructuredRequest, type TurnRequest } from "../src/llm.js";
 import { Tracer } from "../src/trace.js";
 import { createTurn } from "../src/turn.js";
-import { NO_USAGE, collect, harness, quietly, stubLlm } from "./harness.js";
+import { NO_USAGE, collect, harness, quietly, stubLlm, untilAborted } from "./harness.js";
 
 test("a normal answered turn emits delta before done and records both rows", async () => {
   const h = harness();
@@ -483,6 +484,311 @@ test("a trace flush failure does not mask the turn's own error", async () => {
         runTurn({ sessionId: "s", message: "Boom?", command: "test" }),
       /model exploded/
     );
+  } finally {
+    h.cleanup();
+  }
+});
+
+// --- S5 / F4: abort threading -------------------------------------------------
+// The aborted outcome follows the existing checkpoint contract: the Turn
+// rejects with the signal's AbortError, emits no `done`, and writes nothing
+// past the user row that is appended before any phase runs.
+
+const isAbortError = (err: unknown): boolean =>
+  err instanceof Error && err.name === "AbortError";
+
+const SOURCE = {
+  title: "Neon Pricing",
+  url: "https://neon.com/pricing",
+  content: "Neon offers 10 GB of storage.",
+  publishedAt: null,
+};
+
+function startedGate() {
+  let mark!: () => void;
+  const started = new Promise<void>((resolve) => (mark = resolve));
+  return { mark, started };
+}
+
+test("abort during an in-flight search settles promptly with no done and no writes", async () => {
+  const gate = startedGate();
+  let searchSignal: AbortSignal | undefined;
+  const h = harness({
+    llm: stubLlm(async (request) => {
+      await request.search("neon pricing");
+      return { text: "unreachable", stopReason: "answered" as const };
+    }),
+    search: async (_query, signal) => {
+      searchSignal = signal;
+      gate.mark();
+      return untilAborted(signal);
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const { events, onEvent } = collect();
+    const running = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "Neon pricing?",
+        onEvent,
+        command: "test",
+        signal: controller.signal,
+      })
+    );
+    await gate.started;
+    assert.equal(searchSignal, controller.signal, "Turn must thread its signal to search");
+    const abortedAt = performance.now();
+    controller.abort();
+    await assert.rejects(running, isAbortError);
+    assert.ok(
+      performance.now() - abortedAt < 1_000,
+      "aborted turn must settle promptly, not wait out the round-trip"
+    );
+
+    assert.ok(!events.some((e) => e.type === "done"), "aborted turn must not emit done");
+    assert.ok(!events.some((e) => e.type === "delta"), "aborted turn must not emit delta");
+    assert.deepEqual(recentTurns(h.db, "s", 10).map((r) => r.role), ["user"]);
+    assert.equal(openClaims(h.db, "s").length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("abort during page fetch settles before the critic runs", async () => {
+  const gate = startedGate();
+  let criticCalls = 0;
+  const llm = stubLlm(
+    async (request) => {
+      request.onEvent?.({
+        type: "tool",
+        call: { step: 0, name: "web_search", args: { query: "neon" }, ms: 0, results: [SOURCE] },
+      });
+      // A number forces the grounding path (rule-out below).
+      return { text: "Neon offers 10 GB of storage.", stopReason: "answered" as const };
+    },
+    async (request) => {
+      if (request.name === "grounding_critic") criticCalls++;
+      return {};
+    }
+  );
+  const h = harness({
+    llm,
+    fetchPages: async (_urls, signal) => {
+      gate.mark();
+      return untilAborted(signal);
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const { events, onEvent } = collect();
+    const running = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "How much storage?",
+        onEvent,
+        command: "test",
+        signal: controller.signal,
+      })
+    );
+    await gate.started;
+    controller.abort();
+    await assert.rejects(running, isAbortError);
+
+    assert.equal(criticCalls, 0, "critic must not run after an aborted fetch");
+    assert.ok(!events.some((e) => e.type === "done" || e.type === "delta"));
+    assert.deepEqual(recentTurns(h.db, "s", 10).map((r) => r.role), ["user"]);
+    assert.equal(openClaims(h.db, "s").length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("abort during the grounding critic (structured) rejects instead of using the original answer", async () => {
+  const gate = startedGate();
+  const llm = stubLlm(
+    async (request) => {
+      request.onEvent?.({
+        type: "tool",
+        call: { step: 0, name: "web_search", args: { query: "neon" }, ms: 0, results: [SOURCE] },
+      });
+      return { text: "Neon offers 10 GB of storage.", stopReason: "answered" as const };
+    },
+    async (request) => {
+      if (request.name === "grounding_critic") {
+        gate.mark();
+        return untilAborted(request.signal);
+      }
+      return { claims: [] };
+    }
+  );
+  const h = harness({ llm });
+  try {
+    const controller = new AbortController();
+    const { events, onEvent } = collect();
+    const running = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "How much storage?",
+        onEvent,
+        command: "test",
+        signal: controller.signal,
+      })
+    );
+    await gate.started;
+    controller.abort();
+    await assert.rejects(running, isAbortError);
+
+    assert.ok(!events.some((e) => e.type === "done" || e.type === "delta"));
+    assert.deepEqual(recentTurns(h.db, "s", 10).map((r) => r.role), ["user"]);
+    assert.equal(openClaims(h.db, "s").length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("abort after delta discards the turn: no ledger claims, no assistant row (D2)", async () => {
+  const llm = stubLlm(
+    async (request) => {
+      request.onEvent?.({
+        type: "tool",
+        call: { step: 0, name: "web_search", args: { query: "neon" }, ms: 0, results: [SOURCE] },
+      });
+      return { text: "The answer is ready.", stopReason: "answered" as const };
+    },
+    async (request) => {
+      if (request.name === "claim_ledger") return untilAborted(request.signal);
+      return {};
+    }
+  );
+  const h = harness({ llm });
+  try {
+    const controller = new AbortController();
+    const { events, onEvent: collectEvent } = collect();
+    const onEvent = (event: Parameters<typeof collectEvent>[0]) => {
+      collectEvent(event);
+      // The user pressed Stop the moment the answer streamed, while claim
+      // extraction (the ledger write) was still to run.
+      if (event.type === "delta") controller.abort();
+    };
+    const running = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "Say the answer.",
+        onEvent,
+        command: "test",
+        signal: controller.signal,
+      })
+    );
+    await assert.rejects(running, isAbortError);
+
+    assert.ok(events.some((e) => e.type === "delta"), "delta was already streamed");
+    assert.ok(!events.some((e) => e.type === "done"), "aborted turn must not emit done");
+    // D2: nothing durable. Only the user row the Turn wrote up front remains.
+    assert.deepEqual(recentTurns(h.db, "s", 10).map((r) => r.role), ["user"]);
+    assert.equal(openClaims(h.db, "s").length, 0, "aborted turn recorded ledger claims");
+  } finally {
+    h.cleanup();
+  }
+});
+
+// --- S5 / D1: search failures inside the model loop, through the real Turn ---
+
+function fakeModel(responses: unknown[]) {
+  const requests: Array<Record<string, unknown>> = [];
+  let next = 0;
+  const client = {
+    responses: {
+      create: async (request: Record<string, unknown>) => {
+        requests.push(request);
+        const response = responses[next++];
+        if (!response) throw new Error("the loop asked for one response too many");
+        return response;
+      },
+    },
+  } as unknown as OpenAI;
+  return { llm: createLlm(client, "test-model"), requests };
+}
+
+const fnCall = (id: string, query: string) => ({
+  output: [
+    {
+      type: "function_call",
+      name: "web_search",
+      call_id: id,
+      arguments: JSON.stringify({ query }),
+    },
+  ],
+  output_text: "",
+  usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+});
+const msg = (text: string) => ({
+  output: [{ type: "message" }],
+  output_text: text,
+  usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+});
+
+test("search throws once then succeeds: the model sees a tool error and the Turn answers (D1)", async () => {
+  const { llm, requests } = fakeModel([
+    fnCall("call_1", "neon pricing"),
+    fnCall("call_2", "neon free tier"),
+    msg("Recovered answer."),
+  ]);
+  let searches = 0;
+  const h = harness({
+    llm,
+    search: async () => {
+      searches++;
+      if (searches === 1) throw new Error("tavily down");
+      return [];
+    },
+  });
+  try {
+    const result = await quietly(() =>
+      h.runTurn({ sessionId: "s", message: "Neon free tier?", command: "test" })
+    );
+
+    assert.equal(result.answer, "Recovered answer.");
+    assert.equal(result.stopReason, "answered");
+    assert.equal(searches, 2);
+    const secondInput = requests[1].input as Array<Record<string, unknown>>;
+    const toolOutput = secondInput.find(
+      (item) => item.type === "function_call_output" && item.call_id === "call_1"
+    ) as { output: string } | undefined;
+    assert.ok(toolOutput, "the failed search never reached the model");
+    assert.match(toolOutput.output, /tavily down/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("search always throws: the existing budget fallback shows and the Turn does not throw (D1)", async () => {
+  const { llm } = fakeModel([
+    fnCall("call_1", "q1"),
+    fnCall("call_2", "q2"),
+    fnCall("call_3", "q3"),
+    fnCall("call_4", "q4"),
+    fnCall("call_5", "q5"),
+  ]);
+  const h = harness({
+    llm,
+    search: async () => {
+      throw new Error("tavily down");
+    },
+  });
+  try {
+    const { events, onEvent } = collect();
+    const result = await quietly(() =>
+      h.runTurn({ sessionId: "s", message: "Search forever.", onEvent, command: "test" })
+    );
+
+    assert.equal(result.stopReason, "budget");
+    assert.equal(result.answerKind, "fallback");
+    assert.match(result.answer, /^I stopped after 5 steps/);
+    assert.match(result.answer, /Searches run: q1 \| q2/);
+    const done = events.find((e) => e.type === "done");
+    assert.ok(done?.type === "done" && done.stopReason === "budget");
+    assert.deepEqual(recentTurns(h.db, "s", 10).map((r) => r.role), ["user"]);
   } finally {
     h.cleanup();
   }

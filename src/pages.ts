@@ -38,10 +38,37 @@ export function selectUrls(
   return out;
 }
 
+/**
+ * The page-fetch seam. Failure contract (S5/F4): page text is best-effort
+ * enrichment, so ordinary failures — HTTP error, network error, malformed
+ * body, and the per-call timeout — degrade to [] and grounding grades the
+ * search snippets instead. The one exception is a caller abort, which
+ * rejects with the signal's reason: nobody is waiting for the pages, and
+ * swallowing it would let the Turn carry on past a Stop.
+ */
+export type FetchPagesFn = (
+  urls: string[],
+  signal?: AbortSignal
+) => Promise<FetchedPage[]>;
+
+export const DEFAULT_PAGE_FETCH_TIMEOUT_MS = 60_000;
+
+/** Compose the caller's signal with this call's timeout at the adapter seam,
+ * so one hung round-trip can neither outlive a Stop nor hang forever. */
+function withTimeout(
+  signal: AbortSignal | undefined,
+  timeoutMs: number
+): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 export function createFetch(
-  apiKey: string
-): (urls: string[]) => Promise<FetchedPage[]> {
-  return async (urls) => {
+  apiKey: string,
+  options: { timeoutMs?: number } = {}
+): FetchPagesFn {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PAGE_FETCH_TIMEOUT_MS;
+  return async (urls, signal) => {
     if (urls.length === 0) return [];
     try {
       const response = await fetch(ENDPOINT, {
@@ -51,6 +78,7 @@ export function createFetch(
           Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({ urls, chunks_per_source: 2 }),
+        signal: withTimeout(signal, timeoutMs),
       });
       if (!response.ok) return [];
       const body = (await response.json()) as {
@@ -64,7 +92,10 @@ export function createFetch(
         })),
         ...(body.failed_results ?? []).map((r) => ({ url: r.url, text: null })),
       ];
-    } catch {
+    } catch (err) {
+      // Caller abort propagates (see the contract above); a timeout is an
+      // ordinary fetch failure here and degrades to [] like the rest.
+      if (signal?.aborted) throw signal.reason ?? err;
       return [];
     }
   };
