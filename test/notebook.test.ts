@@ -157,6 +157,23 @@ test("a named date fetches that date only", () => {
   db.close();
 });
 
+test("a weekday in a domain does not flip the notebook into date mode", () => {
+  const db = freshDb();
+  seed(db, "2026-11-16", "earlier question");
+  const ctx = { db, sessionId: "s", timeZone: IST };
+
+  const domain = buildNotebook(ctx, "compare Monday.com and ClickUp pricing", NOW);
+  assert.equal(domain.mode, "recent");
+  assert.deepEqual(domain.dates, []);
+  assert.match(domain.text, /earlier question/);
+
+  const dated = buildNotebook(ctx, "what did I ask on Monday?", NOW);
+  assert.equal(dated.mode, "dates");
+  assert.deepEqual(dated.dates, ["2026-11-16"]);
+
+  db.close();
+});
+
 test("a date with nothing says so, in words the model can repeat", () => {
   const db = freshDb();
   seed(db, "2026-11-03", "Which Postgres host should I use?");

@@ -41,3 +41,19 @@ test("ignores plain history recall and non-temporal questions", () => {
 test("a re-check phrase without a date does not trigger", () => {
   assert.equal(detectRecheck("Is your answer still correct?", NOW, IST), null);
 });
+
+test("a weekday in a domain does not trigger a re-check on its own", () => {
+  assert.equal(
+    detectRecheck("What is Monday.com? Has its pricing changed since then?", NOW, IST),
+    null
+  );
+});
+
+test("a real date beside a domain weekday still triggers a re-check", () => {
+  const intent = detectRecheck(
+    "Has Monday.com pricing changed since last Tuesday?",
+    NOW,
+    IST
+  );
+  assert.equal(intent?.date, "2026-11-10");
+});
