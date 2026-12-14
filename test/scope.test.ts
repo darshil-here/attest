@@ -22,6 +22,15 @@ test("removes the adjacent clause, not the sentence that answers the question", 
   assert.equal(result.removed.length, 1);
 });
 
+test("dropping the first clause does not leave a leading separator", () => {
+  const answer =
+    "The 27.x alpha line is experimental; the latest stable release is v26.13.1.";
+  const result = guardScope("What is the latest stable Node.js version?", answer);
+
+  assert.equal(result.answer, "the latest stable release is v26.13.1.");
+  assert.deepEqual(result.removed, ["The 27.x alpha line is experimental"]);
+});
+
 test("keeps the sibling when the question asked for it", () => {
   const answer = "v26.13.1 is LTS. v27 alpha is experimental.";
   const result = guardScope("Compare stable and alpha Node.js", answer);

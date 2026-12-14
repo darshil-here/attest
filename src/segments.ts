@@ -190,9 +190,20 @@ export function mapSegments(
   });
   if (!changed) return { answer: text, changed: false };
   let out = "";
+  let emitted = false;
+  let droppedBefore = false;
   split.segments.forEach((segment, index) => {
     const piece = pieces[index];
-    if (piece !== null) out += segment.separator + piece;
+    if (piece === null) {
+      droppedBefore = true;
+      return;
+    }
+    // The first surviving segment must not inherit the separator that
+    // followed a dropped opening segment ("; ", " " or "\n\n" would become
+    // leading junk). When nothing before it was dropped, its separator is
+    // the text's own leading separator and is preserved.
+    out += (emitted || !droppedBefore ? segment.separator : "") + piece;
+    emitted = true;
   });
   return { answer: out + split.trailing, changed: true };
 }

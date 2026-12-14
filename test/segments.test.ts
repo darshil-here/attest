@@ -3,7 +3,7 @@
 // returns its input unchanged (byte-identical) when it has nothing to do.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { joinSegments, splitSegments } from "../src/segments.js";
+import { joinSegments, mapSegments, splitSegments } from "../src/segments.js";
 import { guardCalibration } from "../src/calibration.js";
 import { guardScope } from "../src/scope.js";
 import { guardUnverified } from "../src/unverified.js";
@@ -101,6 +101,34 @@ test("applyEvidence is a byte-identical no-op when nothing is dropped", () => {
   const result = applyEvidence(answer, []);
   assert.equal(result.answer, answer);
   assert.deepEqual(result.dropped, []);
+});
+
+test("dropping the first segment does not inherit its following separator", () => {
+  const sentences = mapSegments("Alpha sentence. Beta sentence.", {}, (segment, index) =>
+    index === 0 ? null : undefined
+  );
+  assert.equal(sentences.answer, "Beta sentence.");
+
+  const clauses = mapSegments(
+    "Alpha clause; Beta clause.",
+    { clauses: true },
+    (segment, index) => (index === 0 ? null : undefined)
+  );
+  assert.equal(clauses.answer, "Beta clause.");
+
+  const paragraphs = mapSegments(
+    "Alpha paragraph.\n\nBeta paragraph.",
+    { newlineBoundary: true },
+    (segment, index) => (index === 0 ? null : undefined)
+  );
+  assert.equal(paragraphs.answer, "Beta paragraph.");
+});
+
+test("applyEvidence dropping the first clause leaves no leading separator", () => {
+  const result = applyEvidence("Costs $99; prices move continuously.", []);
+
+  assert.equal(result.answer, "prices move continuously.");
+  assert.deepEqual(result.dropped, ["Costs $99;"]);
 });
 
 test("a calibration rewrite in one paragraph leaves other paragraphs and tables byte-identical", () => {
