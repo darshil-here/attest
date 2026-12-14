@@ -10,7 +10,7 @@
 // needs a model.
 import type Database from "better-sqlite3";
 import type { Claim } from "./db.js";
-import { closeClaim, openClaim, saveClaim } from "./db.js";
+import { closeClaim, closeOtherOpenClaims, openClaim, saveClaim } from "./db.js";
 import { localDateInTz } from "./dates.js";
 import { anchorAttribute, claimKey, SIBLING_CONCEPTS } from "./concepts.js";
 import type { Llm, Usage } from "./llm.js";
@@ -229,6 +229,14 @@ export type RecordResult = {
  * - same claim key, new value -> close old row, insert new one
  * - no open row for the key -> insert new one
  *
+ * Reconciling a key also closes any OTHER open rows for that key, pointing
+ * them at the survivor (supersede) or the new row: pre-v4 exact-string keying
+ * could leave parallel opens under one normalised key, and they must not
+ * stay "current" forever (S12 follow-up). `superseded` counts extracted
+ * claims that replaced an existing open claim — NOT rows closed — so those
+ * extra parallel closures don't inflate it; with the normal single open row
+ * per key the count is identical either way.
+ *
  * `valid_from` defaults to the observed local date: without a source-published
  * date we cannot claim to know when a fact became true, only when we saw it.
  *
@@ -258,6 +266,16 @@ export function recordClaims(
         existing &&
         normalisedValue(existing.value) === normalisedValue(claim.value)
       ) {
+        // Retire any stale parallel opens for this key onto the survivor,
+        // so one current belief per key holds again (S12 follow-up).
+        closeOtherOpenClaims(
+          db,
+          sessionId,
+          existing.claimKey,
+          existing.id,
+          localDate,
+          existing.id
+        );
         unchanged++;
         claims.push(existing);
         continue;
@@ -278,6 +296,17 @@ export function recordClaims(
         closeClaim(db, existing.id, localDate, saved.id);
         superseded++;
       }
+      // Close any remaining parallel opens for this key onto the new row
+      // (S12 follow-up); `superseded` above already counted this extracted
+      // claim once, so extra closures don't change the reported count.
+      closeOtherOpenClaims(
+        db,
+        sessionId,
+        saved.claimKey,
+        saved.id,
+        localDate,
+        saved.id
+      );
       inserted++;
       claims.push(saved);
     }

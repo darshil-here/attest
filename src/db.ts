@@ -480,6 +480,32 @@ export function closeClaim(
 }
 
 /**
+ * Close every open row for one claim key except `keepId`, pointing each at
+ * `supersededBy` (the row that replaces or survives it). Returns how many
+ * rows were closed. Rows written under pre-v4 exact-string keying can leave
+ * parallel open claims under one normalised key (S12 follow-up); reconciling
+ * that key closes the stale parallels so exactly one current belief per key
+ * remains. With the normal single open row this closes nothing.
+ */
+export function closeOtherOpenClaims(
+  db: Database.Database,
+  sessionId: string,
+  key: string,
+  keepId: number,
+  validUntil: string,
+  supersededBy: number
+): number {
+  const info = db
+    .prepare(
+      `UPDATE claims SET valid_until = ?, superseded_by = ?
+       WHERE session_id = ? AND claim_key = ?
+         AND valid_until IS NULL AND id <> ?`
+    )
+    .run(validUntil, supersededBy, sessionId, key, keepId);
+  return Number(info.changes);
+}
+
+/**
  * The latest belief per claim key among the claims observed on a local
  * date, oldest first. A same-day supersede leaves both rows on that date;
  * without the per-key MAX(id) the re-check would compare against the

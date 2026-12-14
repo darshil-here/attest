@@ -9,6 +9,7 @@ import {
   openClaim,
   openClaims,
   openDb,
+  saveClaim,
   saveVerification,
   verificationsForClaim,
 } from "../src/db.js";
@@ -263,6 +264,98 @@ test("a value differing only in case/whitespace is unchanged, not a supersede (S
   assert.equal(again.superseded, 0);
   assert.equal(again.claims[0].id, first.claims[0].id);
   assert.equal(openClaims(db, "s").length, 1);
+  db.close();
+});
+
+// --- pre-v4 parallel duplicates (S12 follow-up) -------------------------------
+// Rows written under exact-string keying can leave two open claims with
+// different values under one claim_key. Reconciling that key must close
+// every stale parallel, or it stays "current" in openClaims/notebook forever.
+
+function seedParallelOpens(db: ReturnType<typeof freshDb>) {
+  const older = saveClaim(db, {
+    sessionId: "s",
+    subject: "Postgres hosting",
+    attribute: "agreed price",
+    value: "$19/month",
+    url: null,
+    quote: null,
+    observedAt: NOW.toISOString(),
+    localDate: "2026-11-17",
+  });
+  const newer = saveClaim(db, {
+    sessionId: "s",
+    subject: "POSTGRES HOSTING",
+    attribute: "Agreed price.",
+    value: "$29/month",
+    url: null,
+    quote: null,
+    observedAt: NOW.toISOString(),
+    localDate: "2026-11-17",
+  });
+  assert.equal(older.claimKey, newer.claimKey);
+  assert.equal(openClaims(db, "s").length, 2); // parallel opens before reconcile
+  return { older, newer };
+}
+
+test("recording a new value closes every parallel open for the key (S12 follow-up)", () => {
+  const db = freshDb();
+  const { older, newer } = seedParallelOpens(db);
+
+  const later = new Date("2026-11-18T06:00:00Z");
+  const result = recordClaims(
+    db,
+    "s",
+    [claim("postgres hosting", "agreed price", "$25/month")],
+    later,
+    IST
+  );
+
+  assert.equal(result.inserted, 1);
+  // `superseded` counts extracted claims reconciled, not rows closed: two
+  // rows closed here, one extracted claim superseded.
+  assert.equal(result.superseded, 1);
+  const fresh = result.claims[0];
+  const chain = claimsBySubject(db, "s", "Postgres hosting");
+  assert.equal(chain.length, 3);
+  for (const stale of [older, newer]) {
+    const row = chain.find((c) => c.id === stale.id);
+    assert.equal(row?.validUntil, "2026-11-18");
+    assert.equal(row?.supersededBy, fresh.id);
+  }
+  // One current belief per key again.
+  assert.equal(openClaims(db, "s").length, 1);
+  assert.equal(openClaim(db, "s", "Postgres hosting", "agreed price")?.value, "$25/month");
+  db.close();
+});
+
+test("the unchanged path closes stale parallel opens onto the survivor (S12 follow-up)", () => {
+  const db = freshDb();
+  const { older, newer } = seedParallelOpens(db);
+  // openClaim resolves to the newest parallel ($29); re-observing it is a
+  // no-op for the survivor but must still retire the stale $19 row.
+  const result = recordClaims(
+    db,
+    "s",
+    [claim("Postgres hosting", "agreed price", "$29/month")],
+    new Date("2026-11-18T06:00:00Z"),
+    IST
+  );
+
+  assert.equal(result.unchanged, 1);
+  assert.equal(result.inserted, 0);
+  assert.equal(result.superseded, 0);
+  assert.equal(result.claims[0].id, newer.id); // survivor is the newest row
+
+  const chain = claimsBySubject(db, "s", "POSTGRES HOSTING.");
+  const staleRow = chain.find((c) => c.id === older.id);
+  const survivorRow = chain.find((c) => c.id === newer.id);
+  assert.equal(staleRow?.validUntil, "2026-11-18");
+  assert.equal(staleRow?.supersededBy, newer.id);
+  assert.equal(survivorRow?.validUntil, null);
+  assert.equal(survivorRow?.supersededBy, null);
+  assert.equal(openClaims(db, "s").length, 1);
+  assert.equal(openClaim(db, "s", "postgres hosting", "AGREED PRICE.")?.value, "$29/month");
   db.close();
 });
 
