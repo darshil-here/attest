@@ -163,6 +163,36 @@ test("same subject, different attribute are separate claims", () => {
   db.close();
 });
 
+test("openClaims with a limit returns the newest beliefs first, bounded in SQL", () => {
+  const db = freshDb();
+  recordClaims(
+    db,
+    "s",
+    [
+      claim("Subject 0", "field", "value-0"),
+      claim("Subject 1", "field", "value-1"),
+      claim("Subject 2", "field", "value-2"),
+      claim("Subject 3", "field", "value-3"),
+      claim("Subject 4", "field", "value-4"),
+    ],
+    NOW,
+    IST
+  );
+
+  // Bounded at the seam: only the two newest, newest first — not the two
+  // oldest of a whole-ledger load.
+  assert.deepEqual(
+    openClaims(db, "s", 2).map((c) => c.value),
+    ["value-4", "value-3"]
+  );
+  // Unbounded keeps the legacy no-limit behaviour, now newest first.
+  assert.deepEqual(
+    openClaims(db, "s").map((c) => c.value),
+    ["value-4", "value-3", "value-2", "value-1", "value-0"]
+  );
+  db.close();
+});
+
 test("claims are queried by local date and scoped to a session", () => {
   const db = freshDb();
   recordClaims(db, "s1", [claim("Neon free tier", "storage", "10 GB")], NOW, IST);
