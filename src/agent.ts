@@ -3,53 +3,30 @@
 // interface with stub adapters and no import-time construction. This file is
 // where the real adapters, config and DB are wired to that interface, and it
 // owns the terminal: the REPL and the single-question entry.
+//
+// Importing this module constructs nothing: no config is read and no client
+// or DB is created. `createRuntime` is the lazy factory that wires the real
+// adapters on first use, so the web server can import this module statically
+// and stay testable without model or search keys.
 import "./env.js";
 import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import type Database from "better-sqlite3";
 import OpenAI from "openai";
-import { loadConfig } from "./config.js";
+import { loadConfig, type Config } from "./config.js";
 import { openDb } from "./db.js";
 import { createLlm } from "./llm.js";
 import { createSearch } from "./search.js";
 import { createFetch } from "./pages.js";
 import { createTurn, type RunTurn } from "./turn.js";
 
-export const config = loadConfig();
-const search = createSearch(config.tavilyApiKey);
-const fetchPages = createFetch(config.tavilyApiKey);
-const llm = createLlm(new OpenAI({ apiKey: config.openaiApiKey }), config.model);
-
-let sharedDb: Database.Database | undefined;
-
-/** One connection per process, opened on first use. */
-export function getDb(): Database.Database {
-  sharedDb ??= openDb(config.dbPath);
-  return sharedDb;
-}
-
-let boundRunTurn: RunTurn | undefined;
-
-/** The Turn module bound to the real adapters and this process's DB. Built on
- * first use, so importing this module still opens no DB. */
-function realRunTurn(): RunTurn {
-  boundRunTurn ??= createTurn({
-    llm,
-    search,
-    fetchPages,
-    db: getDb(),
-    timeZone: config.timeZone,
-    settings: {
-      model: config.model,
-      tracesDir: config.tracesDir,
-      maxSteps: config.maxSteps,
-      maxRecheckSearches: config.maxRecheckSearches,
-      maxPageFetches: config.maxPageFetches,
-    },
-  });
-  return boundRunTurn;
-}
+export type Runtime = {
+  config: Config;
+  getDb: () => Database.Database;
+  runTurn: RunTurn;
+  close: () => void;
+};
 
 /** The trace command for a turn whose caller named none, from this process's
  * own invocation. Read at call time, never at import. */
@@ -60,11 +37,83 @@ function invocationLabel(): string {
     : `npm start -- ${JSON.stringify(singleQuestion)}`;
 }
 
-/** The bound real runTurn the web server entry point calls. */
-export const runTurn: RunTurn = async (args) =>
-  realRunTurn()({ ...args, command: args.command ?? invocationLabel() });
+/**
+ * Wire the real adapters, config and DB into a Turn. Config is validated
+ * here, when called — not at import — and the DB connection opens on first
+ * use (`getDb` or the first turn), once per runtime.
+ */
+export function createRuntime(
+  env: NodeJS.ProcessEnv = process.env
+): Runtime {
+  const config = loadConfig(env);
+  const search = createSearch(config.tavilyApiKey);
+  const fetchPages = createFetch(config.tavilyApiKey);
+  const llm = createLlm(
+    new OpenAI({ apiKey: config.openaiApiKey }),
+    config.model
+  );
 
-async function chat(run: RunTurn, sessionId: string): Promise<void> {
+  let db: Database.Database | undefined;
+  const getDb = (): Database.Database => {
+    db ??= openDb(config.dbPath);
+    return db;
+  };
+
+  let boundRunTurn: RunTurn | undefined;
+  const realRunTurn = (): RunTurn => {
+    boundRunTurn ??= createTurn({
+      llm,
+      search,
+      fetchPages,
+      db: getDb(),
+      timeZone: config.timeZone,
+      settings: {
+        model: config.model,
+        tracesDir: config.tracesDir,
+        maxSteps: config.maxSteps,
+        maxRecheckSearches: config.maxRecheckSearches,
+        maxPageFetches: config.maxPageFetches,
+      },
+    });
+    return boundRunTurn;
+  };
+
+  const runTurn: RunTurn = async (args) =>
+    realRunTurn()({ ...args, command: args.command ?? invocationLabel() });
+
+  return {
+    config,
+    getDb,
+    runTurn,
+    close: () => {
+      boundRunTurn = undefined;
+      if (db) {
+        db.close();
+        db = undefined;
+      }
+    },
+  };
+}
+
+let sharedRuntime: Runtime | undefined;
+
+function defaultRuntime(): Runtime {
+  sharedRuntime ??= createRuntime();
+  return sharedRuntime;
+}
+
+/** One connection per process, opened on first use via the shared runtime. */
+export function getDb(): Database.Database {
+  return defaultRuntime().getDb();
+}
+
+/** The bound real runTurn the web server entry point calls, built lazily via
+ * the shared runtime so importing this module still constructs nothing. */
+export const runTurn: RunTurn = async (args) =>
+  defaultRuntime().runTurn(args);
+
+async function chat(run: RunTurn, config: Config): Promise<void> {
+  const sessionId = config.sessionId;
   const interactive = process.stdin.isTTY === true;
   const prompt = interactive ? "you> " : "";
 
@@ -117,20 +166,18 @@ function isEntryPoint(): boolean {
 if (isEntryPoint()) {
   const singleQuestion = process.argv[2];
   // CLI turns carry their invocation as the trace command, as they did when
-  // the default lived inside the turn.
-  const cliRunTurn: RunTurn = async (args) =>
-    realRunTurn()({ ...args, command: args.command ?? invocationLabel() });
-
-  const db = getDb();
+  // the default lived inside the turn; runtime.runTurn applies it.
+  const runtime = createRuntime();
+  const db = runtime.getDb();
   try {
     if (singleQuestion !== undefined) {
-      const result = await cliRunTurn({
-        sessionId: config.sessionId,
+      const result = await runtime.runTurn({
+        sessionId: runtime.config.sessionId,
         message: singleQuestion,
       });
       if (result.stopReason !== "answered") process.exitCode = 1;
     } else {
-      await chat(cliRunTurn, config.sessionId);
+      await chat(runtime.runTurn, runtime.config);
     }
   } finally {
     db.close();

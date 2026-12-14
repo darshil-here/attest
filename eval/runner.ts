@@ -486,7 +486,15 @@ export function makeJudge(env: NodeJS.ProcessEnv): Llm {
   return createLlm(new OpenAI({ apiKey }), model);
 }
 
-export function readEnvFile(path = ".env"): NodeJS.ProcessEnv {
+/**
+ * Read `.env` into an env object WITHOUT mutating `process.env`. The shell
+ * environment wins over the file — the same precedence `process.loadEnvFile`
+ * gives on the `src/` entry paths — so both paths resolve a key the same way.
+ */
+export function readEnvFile(
+  path = ".env",
+  env: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
   const out: Record<string, string> = {};
   try {
     for (const line of readFileSync(path, "utf8").split("\n")) {
@@ -496,7 +504,10 @@ export function readEnvFile(path = ".env"): NodeJS.ProcessEnv {
   } catch {
     // The caller's environment may already carry the keys.
   }
-  return { ...process.env, ...out };
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined) out[name] = value;
+  }
+  return out;
 }
 
 export function writeReport(text: string): string {
