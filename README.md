@@ -63,11 +63,12 @@ Everything else has working defaults and can be left alone.
 ## Layout
 
 - `src/` : Agent code
-  - `agent.ts` : Runs one turn
+  - `agent.ts` : CLI entry and composition (real adapters, config, DB)
+  - `turn.ts` : Runs one turn
   - `notebook.ts` : Builds memory
   - `recheck.ts` : Compares facts
   - `server.ts` : Serves the web chat
-- `test/` : 237 offline tests
+- `test/` : 243 offline tests
 - `eval/` : The 24 acceptance cases and how to run them
 - `web/` : HTML, CSS, and JS for the chat (no build step)
 - `data/`, `traces/` : Runtime output (gitignored)

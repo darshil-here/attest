@@ -6,7 +6,7 @@ import { request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RunEvent } from "../src/agent.js";
+import type { RunEvent } from "../src/turn.js";
 import { appendTurn, openDb } from "../src/db.js";
 import { createApp, type AppDeps } from "../src/server.js";
 

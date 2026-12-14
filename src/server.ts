@@ -13,7 +13,7 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type Database from "better-sqlite3";
-import type { RunEvent, runTurn as RunTurn } from "./agent.js";
+import type { RunEvent, RunTurn } from "./turn.js";
 import { recentTurns } from "./db.js";
 
 export type AppDeps = {
@@ -21,7 +21,7 @@ export type AppDeps = {
   timeZone: string;
   /** The one conversation the UI opens; the CLI's session by default. */
   defaultSessionId: string;
-  runTurn: typeof RunTurn;
+  runTurn: RunTurn;
   webDir: string;
   phoneImagePath: string;
 };
