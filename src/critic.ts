@@ -18,6 +18,7 @@ import {
   isLeadIn,
   type VerifiedStatement,
 } from "./support.js";
+import { createSourceResolver } from "./retrieved.js";
 import { canonicalUrl } from "./url.js";
 
 export type GroundResult = {
@@ -185,19 +186,15 @@ export async function ground(
       byUrl.set(key, previous ? `${previous}\n${text}` : text);
     }
 
-    const allowed = new Set(sources.map((source) => source.url));
-    const retrieved = new Map(
-      sources.map((source) => [canonicalUrl(source.url), source.url])
-    );
+    const sourceResolver = createSourceResolver(sources);
 
     // A URL the critic wrote that canonicalises to a retrieved page is the same
     // evidence: point the statement at the URL we actually fetched. A URL we
     // never retrieved is not evidence and cannot verify a claim.
     const verified: VerifiedStatement[] = statements.map((statement) => {
       let url = statement.url;
-      if (url && !allowed.has(url)) {
-        const match = retrieved.get(canonicalUrl(url));
-        url = match ?? null;
+      if (url && !sourceResolver.hasExactUrl(url)) {
+        url = sourceResolver.resolve(url);
       }
       const quote =
         (statement.quote ?? "").trim() === "" ? null : statement.quote;
@@ -236,8 +233,8 @@ export async function ground(
       );
       final = dropSourcesBlock(applied.answer);
       citedUrls = urlsIn(final)
-        .map((url) => retrieved.get(canonicalUrl(url)))
-        .filter((url): url is string => url !== undefined);
+        .map((url) => sourceResolver.resolve(url))
+        .filter((url): url is string => url !== null);
       final = stripCitations(final);
       droppedClaims = applied.dropped;
     } else if (statements.length === 0) {
@@ -246,8 +243,8 @@ export async function ground(
       // citations that point outside the retrieved set.
       final = dropSourcesBlock(stripCitations(answer));
       citedUrls = urlsIn(answer)
-        .map((url) => retrieved.get(canonicalUrl(url)))
-        .filter((url): url is string => url !== undefined);
+        .map((url) => sourceResolver.resolve(url))
+        .filter((url): url is string => url !== null);
       droppedClaims = [];
     } else {
       // The statements are the answer. There is no draft to split into
