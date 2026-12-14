@@ -15,10 +15,11 @@ import { buildNotebook, withRecalledQuestion } from "./notebook.js";
 import type { Llm, StopReason, ToolCall } from "./llm.js";
 import {
   rankByFreshness,
+  type SearchFn,
   type SearchResult,
   type EnrichedSource,
 } from "./search.js";
-import { selectUrls, type FetchedPage } from "./pages.js";
+import { selectUrls, type FetchPagesFn } from "./pages.js";
 import { extractSourceDate, relativeDateMention } from "./source-date.js";
 import { ground, needsGrounding } from "./critic.js";
 import { sourcesSection, stripCitations, urlsIn } from "./sources.js";
@@ -113,13 +114,16 @@ export type TurnSettings = {
   maxPageFetches: number;
 };
 
-/** Everything a Turn needs from outside itself. Search throws on failure and
- * page fetch returns [] on failure, exactly as the real adapters do; the
- * progress reporting around search stays inside the module. */
+/** Everything a Turn needs from outside itself. Both adapters take the
+ * caller's AbortSignal (S5/F4) and keep their failure contracts: search
+ * throws on failure (the model loop turns that into a tool error, the
+ * re-check into a failed search), page fetch degrades to [] on ordinary
+ * failure but propagates a caller abort. The progress reporting around
+ * search stays inside the module. */
 export type TurnDeps = {
   llm: Llm;
-  search: (query: string) => Promise<SearchResult[]>;
-  fetchPages: (urls: string[]) => Promise<FetchedPage[]>;
+  search: SearchFn;
+  fetchPages: FetchPagesFn;
   db: Database.Database;
   timeZone: string;
   settings: TurnSettings;
@@ -158,7 +162,8 @@ export function createTurn(deps: TurnDeps): RunTurn {
    * Post-answer claim recording. This is pipeline code, not a second tool: the
    * model still exposes exactly one tool (web_search). It is deliberately
    * best-effort — a ledger failure must never turn a good answer into a failed
-   * turn, so errors are traced rather than thrown.
+   * turn, so errors are traced rather than thrown. The one exception is a
+   * caller abort (S5/D2): it propagates, and the aborted turn records nothing.
    */
   async function ledger(
     ctx: SessionContext,
@@ -166,7 +171,8 @@ export function createTurn(deps: TurnDeps): RunTurn {
     answer: string,
     sources: SearchResult[],
     now: Date,
-    question: string
+    question: string,
+    signal?: AbortSignal
   ): Promise<ClaimsSummary | null> {
     // No search means no external facts were introduced, so there is nothing to
     // put in the ledger. Skipping saves a model call on arithmetic/memory turns.
@@ -178,7 +184,8 @@ export function createTurn(deps: TurnDeps): RunTurn {
         llm,
         answer,
         sources,
-        question
+        question,
+        signal
       );
       tracer.llmCall({
         label: "claims",
@@ -186,6 +193,10 @@ export function createTurn(deps: TurnDeps): RunTurn {
         ms: performance.now() - started,
         usage,
       });
+
+      // S5/D2: an abort that raced with extraction discards the turn before
+      // anything is recorded, even if the extraction call itself resolved.
+      signal?.throwIfAborted();
 
       const result = recordClaims(
         ctx.db,
@@ -209,6 +220,9 @@ export function createTurn(deps: TurnDeps): RunTurn {
       tracer.claims(summary);
       return summary;
     } catch (err) {
+      // S5/D2: extraction failure is best-effort and traced, but a caller
+      // abort is not — it discards the turn (no claims, no assistant row).
+      if (signal?.aborted) throw err;
       const summary: ClaimsSummary = {
         extracted: 0,
         inserted: 0,
@@ -272,20 +286,26 @@ export function createTurn(deps: TurnDeps): RunTurn {
     const checkpoint = (): void => hooks.signal?.throwIfAborted();
 
     // The same search function for the model's tool and the re-check fan-out,
-    // with progress reported around it. Errors pass through untouched.
-    const trackedSearch = async (query: string): Promise<SearchResult[]> => {
+    // with progress reported around it. Errors pass through untouched; the
+    // caller's signal rides along so Stop settles an in-flight search during
+    // the round-trip, not at the next checkpoint (S5/F4).
+    const trackedSearch: SearchFn = async (query, signal) => {
       checkpoint();
       status("search", `Searching the web: ${query}`);
       try {
-        const found = await search(query);
+        const found = await search(query, signal ?? hooks.signal);
+        // A search that ignores the signal must not revive an aborted turn.
+        checkpoint();
         status("search", `Found ${plural(found.length, "result")}`);
         return found;
       } catch (err) {
-        status(
-          "search",
-          `Search failed for "${query}": ${message(err)}`,
-          "warn"
-        );
+        if (!hooks.signal?.aborted) {
+          status(
+            "search",
+            `Search failed for "${query}": ${message(err)}`,
+            "warn"
+          );
+        }
         throw err;
       }
     };
@@ -364,6 +384,7 @@ export function createTurn(deps: TurnDeps): RunTurn {
           llm,
           instructions,
           search: trackedSearch,
+          signal: hooks.signal,
           maxSearches: settings.maxRecheckSearches,
           notebookText: notebook.text,
           onPlan: ({ subjects }) => {
@@ -397,6 +418,8 @@ export function createTurn(deps: TurnDeps): RunTurn {
             : `\nRECHECK (${report.intent.date}):\n${answer}`
         );
 
+        // S5/D2: an aborted turn records no assistant row, on any path.
+        checkpoint();
         return conclude(
           ctx,
           tracer,
@@ -423,6 +446,7 @@ export function createTurn(deps: TurnDeps): RunTurn {
         search: trackedSearch,
         toolDescription: "Search the web. Use for anything current or factual.",
         maxSteps: settings.maxSteps,
+        signal: hooks.signal,
         onEvent: (event) => {
           if (event.type === "step") {
             tracer.log(`\n--- step ${event.step}, ${event.items} items ---`);
@@ -538,7 +562,8 @@ export function createTurn(deps: TurnDeps): RunTurn {
           "grounding",
           `Grounding: fetching ${plural(urls.length, "source page")} to verify the claims`
         );
-        const pages = await fetchPages(urls);
+        const pages = await fetchPages(urls, hooks.signal);
+        checkpoint();
         const enriched: EnrichedSource[] = rankedSources.map((source) => {
           const pageText =
             pages.find((p) => samePage(p.url, source.url))?.text ?? null;
@@ -551,7 +576,8 @@ export function createTurn(deps: TurnDeps): RunTurn {
           };
         });
 
-        const grounded = await ground(llm, answer, enriched, userText);
+        const grounded = await ground(llm, answer, enriched, userText, hooks.signal);
+        checkpoint();
         tracer.llmCall({
           label: "critic",
           step: null,
@@ -604,6 +630,7 @@ export function createTurn(deps: TurnDeps): RunTurn {
         );
         const answer = budgetAnswer(searches, settings.maxSteps);
         tracer.log("\nFINAL (incomplete):\n" + answer);
+        checkpoint();
         return conclude(
           ctx,
           tracer,
@@ -625,14 +652,21 @@ export function createTurn(deps: TurnDeps): RunTurn {
         // sees the same facts.
         hooks.emit?.({ type: "delta", text: finalAnswer });
         if (sources.length > 0) status("claims", "Extracting claims to remember");
+        // S5/D2: Stop may have landed with (or just after) the delta. The
+        // ledger call carries the signal and rethrows on abort, and the
+        // checkpoint here also catches a signal that fired while the delta
+        // was being emitted — either way nothing durable is recorded and
+        // Stop does not wait for extraction.
         const recorded = await ledger(
           ctx,
           tracer,
           finalAnswer,
           sources,
           now,
-          userText
+          userText,
+          hooks.signal
         );
+        checkpoint();
         if (recorded?.error) {
           status(
             "claims",
@@ -652,6 +686,8 @@ export function createTurn(deps: TurnDeps): RunTurn {
         }
       }
 
+      // Last guard before the assistant row is written (S5/D2).
+      checkpoint();
       return conclude(
         ctx,
         tracer,
@@ -704,6 +740,12 @@ export function createTurn(deps: TurnDeps): RunTurn {
       command: args.command,
     });
     const ms = Math.round(performance.now() - started);
+
+    // S5: an abort that lands as the turn finishes must not be reported as a
+    // completed answer. (The assistant row is already written by conclude;
+    // the checkpoints inside the turn are what keep it unwritten when the
+    // abort lands during any phase.)
+    args.signal?.throwIfAborted();
 
     // Budget and re-check paths answer without a ledger, so they reach here
     // without a delta. The normal path already emitted its answer above.

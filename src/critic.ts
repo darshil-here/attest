@@ -140,7 +140,8 @@ export async function ground(
   llm: Llm,
   answer: string,
   sources: EnrichedSource[],
-  question: string
+  question: string,
+  signal?: AbortSignal
 ): Promise<GroundResult> {
   const sourceBlock =
     sources
@@ -158,6 +159,7 @@ export async function ground(
       schema: CRITIC_SCHEMA,
       instructions: CRITIC_INSTRUCTIONS,
       input: `QUESTION:\n${question}\n\nANSWER:\n${answer}\n\nSOURCES:\n${sourceBlock}`,
+      signal,
     });
 
     const statements = data.statements ?? [];
@@ -313,6 +315,10 @@ export async function ground(
       usage,
     };
   } catch (err) {
+    // S5/F4: an ordinary critic failure keeps the original answer, but a
+    // caller abort propagates — the Turn must discard, not fall back to
+    // showing an answer the user just stopped.
+    if (signal?.aborted) throw err;
     return {
       answer,
       statements: 0,

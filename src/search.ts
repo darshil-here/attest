@@ -35,10 +35,36 @@ export function rankByFreshness(results: SearchResult[]): SearchResult[] {
   return [...dated.map((d) => d.result), ...undated];
 }
 
+/**
+ * The web-search seam. Failure contract (S5/F4): rejects on HTTP failure,
+ * malformed body, network error, per-call timeout, and caller abort — it
+ * never hides a failure behind []. Callers that can degrade (the model loop,
+ * the re-check fan-out) catch and decide; abort rejections carry the
+ * signal's reason (AbortError for the caller, TimeoutError for the bound).
+ */
+export type SearchFn = (
+  query: string,
+  signal?: AbortSignal
+) => Promise<SearchResult[]>;
+
+export const DEFAULT_SEARCH_TIMEOUT_MS = 30_000;
+
+/** Compose the caller's signal with this call's timeout at the adapter seam,
+ * so one hung round-trip can neither outlive a Stop nor hang forever. */
+function withTimeout(
+  signal: AbortSignal | undefined,
+  timeoutMs: number
+): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 export function createSearch(
-  apiKey: string
-): (query: string) => Promise<SearchResult[]> {
-  return async (query) => {
+  apiKey: string,
+  options: { timeoutMs?: number } = {}
+): SearchFn {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS;
+  return async (query, signal) => {
     const response = await fetch(ENDPOINT, {
       method: "POST",
       headers: {
@@ -50,6 +76,7 @@ export function createSearch(
         max_results: 5,
         include_published_date: true,
       }),
+      signal: withTimeout(signal, timeoutMs),
     });
     if (!response.ok) {
       throw new Error(`Tavily ${response.status}: ${await response.text()}`);

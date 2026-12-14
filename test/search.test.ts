@@ -59,3 +59,64 @@ test("createSearch requests and maps published_date", async () => {
     globalThis.fetch = original;
   }
 });
+
+// S5/F4: search throws on failure (HTTP, timeout, caller abort) — it never
+// hides a failure behind [].
+test("createSearch passes a composed signal to fetch and caller abort rejects", async () => {
+  const original = globalThis.fetch;
+  let fetchSignal: AbortSignal | undefined;
+  globalThis.fetch = async (_url, init) => {
+    fetchSignal = init?.signal ?? undefined;
+    const signal = fetchSignal;
+    assert.ok(signal, "search must hand fetch a signal");
+    return new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  };
+  try {
+    const controller = new AbortController();
+    const search = createSearch("tvly-test", { timeoutMs: 60_000 });
+    const call = search("ChatGPT Plus price", controller.signal);
+    // The stub runs synchronously up to the hang, so the signal is captured.
+    assert.ok(fetchSignal);
+    assert.notEqual(fetchSignal, controller.signal, "fetch gets the composed signal");
+    controller.abort();
+    await assert.rejects(
+      call,
+      (err: unknown) => err instanceof Error && err.name === "AbortError"
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("createSearch timeout cuts off a hung fetch without a caller abort", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const signal = init?.signal;
+    assert.ok(signal, "search must hand fetch a signal");
+    return new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  };
+  try {
+    const search = createSearch("tvly-test", { timeoutMs: 20 });
+    await assert.rejects(
+      search("ChatGPT Plus price"),
+      (err: unknown) => err instanceof Error && err.name === "TimeoutError"
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("createSearch throws on an HTTP failure instead of returning []", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async () =>
+    ({ ok: false, status: 500, text: async () => "boom" }) as Response;
+  try {
+    await assert.rejects(createSearch("tvly-test")("q"), /Tavily 500: boom/);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

@@ -1444,3 +1444,45 @@ test("a changed value whose URL was not retrieved is not_found and not a ledger 
   assert.equal(verifications[0].result, "not_found");
   db.close();
 });
+
+// S5/F4: aborting a re-check mid fan-out rejects the whole re-check. The
+// per-query search catch must not count an abort as a "failed search" and
+// carry on to write verifications for a turn nobody is waiting for.
+test("an abort during the re-check searches rejects and writes no verifications (S5)", async () => {
+  const db = freshDb();
+  const claim = recordClaims(
+    db, "s", [extracted("A", "price", "$10")], NOW, IST
+  ).claims[0];
+
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => (markStarted = resolve));
+  const controller = new AbortController();
+
+  const call = recheck({
+    ctx: { db, sessionId: "s", timeZone: IST },
+    intent: { date: "2026-11-17", phrase: "still correct" },
+    userText: "Is A still correct?",
+    now: NOW,
+    llm: stubLlm({ results: [] }),
+    instructions: "You are a research assistant.",
+    maxSearches: 8,
+    signal: controller.signal,
+    search: async (_query, signal) => {
+      markStarted();
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    },
+  });
+  await started;
+  controller.abort();
+
+  await assert.rejects(
+    call,
+    (err: unknown) => err instanceof Error && err.name === "AbortError"
+  );
+  assert.equal(verificationsForClaim(db, "s", claim.id).length, 0);
+  db.close();
+});

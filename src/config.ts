@@ -15,6 +15,11 @@ export type Config = {
   maxRecheckSearches: number;
   maxPageFetches: number;
   port: number;
+  /** Per-call timeouts in ms (S5/F4): a hung adapter call is cut off at its
+   * own bound instead of hanging the turn (and the SSE stream) forever. */
+  llmTimeoutMs: number;
+  searchTimeoutMs: number;
+  pageFetchTimeoutMs: number;
 };
 
 function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
@@ -68,6 +73,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxRecheckSearches: positiveInt(env, "MAX_RECHECK_SEARCHES", 12),
     maxPageFetches: positiveInt(env, "MAX_PAGE_FETCHES", 6),
     port: portValue(env, 3000),
+    llmTimeoutMs: positiveInt(env, "LLM_TIMEOUT_MS", 120_000),
+    searchTimeoutMs: positiveInt(env, "SEARCH_TIMEOUT_MS", 30_000),
+    pageFetchTimeoutMs: positiveInt(env, "PAGE_FETCH_TIMEOUT_MS", 60_000),
   };
 
   // Fail before the first turn, not halfway through an answer.

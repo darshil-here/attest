@@ -46,11 +46,16 @@ export function createRuntime(
   env: NodeJS.ProcessEnv = process.env
 ): Runtime {
   const config = loadConfig(env);
-  const search = createSearch(config.tavilyApiKey);
-  const fetchPages = createFetch(config.tavilyApiKey);
+  const search = createSearch(config.tavilyApiKey, {
+    timeoutMs: config.searchTimeoutMs,
+  });
+  const fetchPages = createFetch(config.tavilyApiKey, {
+    timeoutMs: config.pageFetchTimeoutMs,
+  });
   const llm = createLlm(
     new OpenAI({ apiKey: config.openaiApiKey }),
-    config.model
+    config.model,
+    { timeoutMs: config.llmTimeoutMs }
   );
 
   let db: Database.Database | undefined;
