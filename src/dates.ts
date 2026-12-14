@@ -187,20 +187,24 @@ export function parseDateRefs(
     }
   );
 
-  scan(/\btoday\b/gi, (m) => ({ label: m[0], date: today }));
+  // "today"/"yesterday" and both weekday scans below reject a word glued to
+  // token-internal punctuation ('.', '-', '/', '@', '#'): those joins are \b
+  // boundaries, so without the guard "today.com", "www.today.com",
+  // "today@example.com", "example.com/yesterday" and "today-board" (like
+  // "Monday.com" for the weekdays) would read as the word named standalone.
+  // The trailing guard needs a letter/digit after the joiner, so sentence
+  // punctuation still counts ("today.", "yesterday,", "yesterday's results").
+  scan(/(?<![.\-/@#])\btoday\b(?![.\-/@#][A-Za-z0-9])/gi, (m) => ({
+    label: m[0],
+    date: today,
+  }));
 
-  scan(/\byesterday\b/gi, (m) => ({
+  scan(/(?<![.\-/@#])\byesterday\b(?![.\-/@#][A-Za-z0-9])/gi, (m) => ({
     label: m[0],
     date: addDays(today, -1),
   }));
 
   // "last Tuesday" on a Tuesday means seven days ago, not today.
-  // Both weekday scans reject a weekday glued to token-internal punctuation
-  // ('.', '-', '/', '@', '#'): those joins are \b boundaries, so without the
-  // guard "Monday.com", "www.monday.com", "monday@example.com",
-  // "example.com/monday" and "monday-board" would read as the weekday named
-  // standalone. The trailing guard needs a letter/digit after the joiner, so
-  // sentence punctuation still counts ("on Monday.", "Monday,", "Monday's").
   scan(
     new RegExp(
       `(?<![.\\-/@#])\\blast\\s+(${WEEKDAY_PATTERN})\\b(?![.\\-/@#][A-Za-z0-9])`,
