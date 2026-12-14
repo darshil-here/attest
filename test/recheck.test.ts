@@ -1142,7 +1142,10 @@ test("a failed extraction is reported and leaves every claim not_found", async (
   assert.equal(report.errors.extraction, "model unavailable");
   assert.equal(report.fresh[0].status, "not_found");
   assert.equal(report.answer, "I could not verify the current price.");
-  assert.equal(report.writeBack.verifications, 1);
+  // F5b: extraction never checked the claim, so no not_found verification is
+  // written for it — consistent with the all-searches-failed path. (This
+  // expectation previously asserted 1 and encoded the defective behaviour.)
+  assert.equal(report.writeBack.verifications, 0);
   db.close();
 });
 
@@ -1249,5 +1252,195 @@ test("the answer call is told not_found rows are unverified", async () => {
     developer.some((message) => message.content.includes("not_found")),
     "the diff should also name not_found rows"
   );
+  db.close();
+});
+
+// --- S6 / F5 failure modes ---------------------------------------------------
+
+test("a throwing answer call falls back to the code-rendered diff (F5a)", async () => {
+  const db = freshDb();
+  const claim = recordClaims(
+    db, "s", [extracted("A", "price", "$10")], NOW, IST
+  ).claims[0];
+
+  const llm: Llm = {
+    structured: async <T>() => ({
+      data: {
+        results: [
+          {
+            claimId: claim.id,
+            value: "$10",
+            url: "https://neon.com/pricing",
+            quote: "$10",
+            status: "unchanged",
+          },
+        ],
+      } as T,
+      usage: NO_USAGE,
+    }),
+    turn: async () => {
+      throw new Error("answer model unavailable");
+    },
+  };
+
+  // The Turn completes (does not reject) with the deterministic diff answer,
+  // because the diff already exists for exactly this case.
+  const report = await recheck({
+    ctx: { db, sessionId: "s", timeZone: IST },
+    intent: { date: "2026-11-17", phrase: "still correct" },
+    userText: "Is A still correct?",
+    now: NOW,
+    llm,
+    instructions: "You are a research assistant.",
+    maxSearches: 8,
+    search: async () => [
+      { title: "A", url: "https://neon.com/pricing", content: "$10" },
+    ],
+  });
+
+  assert.equal(report.answerKind, "fallback");
+  assert.equal(report.stopReason, "answered");
+  assert.match(report.answer, /A \/ price: unchanged at \$10/);
+  assert.match(report.errors.answer ?? "", /answer model unavailable/);
+  // Extraction succeeded, so the checked claim is still written back.
+  assert.equal(report.writeBack.verifications, 1);
+  db.close();
+});
+
+test("when every search fails there is no extraction call and no verifications (F5b)", async () => {
+  const db = freshDb();
+  const claim = recordClaims(
+    db, "s", [extracted("A", "price", "$10")], NOW, IST
+  ).claims[0];
+
+  let structuredCalls = 0;
+  let turnCalls = 0;
+  const llm: Llm = {
+    structured: async <T>() => {
+      structuredCalls++;
+      return { data: { results: [] } as T, usage: NO_USAGE };
+    },
+    turn: async () => {
+      turnCalls++;
+      return { text: "", stopReason: "answered" as const };
+    },
+  };
+
+  const report = await recheck({
+    ctx: { db, sessionId: "s", timeZone: IST },
+    intent: { date: "2026-11-17", phrase: "still correct" },
+    userText: "Is A still correct?",
+    now: NOW,
+    llm,
+    instructions: "You are a research assistant.",
+    maxSearches: 8,
+    search: async () => {
+      throw new Error("search unavailable");
+    },
+  });
+
+  assert.equal(structuredCalls, 0);
+  assert.equal(turnCalls, 0);
+  assert.equal(report.llmCalls.length, 0);
+  assert.ok(report.queries.length > 0);
+  assert.equal(report.failedSearches, report.queries.length);
+  assert.match(report.answer, /every web search failed/);
+  assert.equal(report.writeBack.verifications, 0);
+  assert.equal(verificationsForClaim(db, "s", claim.id).length, 0);
+  db.close();
+});
+
+test("a failed extraction writes no verifications for unchecked claims (F5b)", async () => {
+  const db = freshDb();
+  const claim = recordClaims(
+    db, "s", [extracted("A", "price", "$10")], NOW, IST
+  ).claims[0];
+
+  const llm: Llm = {
+    structured: async () => {
+      throw new Error("model unavailable");
+    },
+    turn: async () => ({ text: "I could not verify the current price.", stopReason: "answered" as const }),
+  };
+
+  const report = await recheck({
+    ctx: { db, sessionId: "s", timeZone: IST },
+    intent: { date: "2026-11-17", phrase: "still correct" },
+    userText: "Is A still correct?",
+    now: NOW,
+    llm,
+    instructions: "You are a research assistant.",
+    search: async () => [
+      { title: "A", url: "https://neon.com/pricing", content: "$10" },
+    ],
+    maxSearches: 8,
+  });
+
+  assert.equal(report.errors.extraction, "model unavailable");
+  // The diff still reports the claim honestly as not found...
+  assert.equal(report.fresh[0].status, "not_found");
+  assert.equal(report.answer, "I could not verify the current price.");
+  // ...but nothing was checked, so the ledger gains no verification row.
+  assert.equal(report.writeBack.verifications, 0);
+  assert.equal(report.writeBack.inserted, 0);
+  assert.equal(verificationsForClaim(db, "s", claim.id).length, 0);
+  assert.equal(openClaim(db, "s", "A", "price")?.value, "$10");
+  db.close();
+});
+
+test("a changed value whose URL was not retrieved is not_found and not a ledger change (F5c)", async () => {
+  const db = freshDb();
+  const claim = recordClaims(
+    db, "s", [extracted("Alpha", "price", "$10")], NOW, IST
+  ).claims[0];
+
+  // Extraction reports a change at a URL that was never retrieved, so the
+  // allowed-map nullifies it. A change without a retrieved URL is not usable
+  // evidence.
+  const llm: Llm = {
+    structured: async <T>() => ({
+      data: {
+        results: [
+          {
+            claimId: claim.id,
+            value: "$9",
+            url: "https://invented.example/pricing",
+            quote: "$9",
+            status: "changed",
+          },
+        ],
+      } as T,
+      usage: NO_USAGE,
+    }),
+    turn: async () => ({
+      text: "I could not verify a current value for Alpha.",
+      stopReason: "answered" as const,
+    }),
+  };
+
+  const report = await recheck({
+    ctx: { db, sessionId: "s", timeZone: IST },
+    intent: { date: "2026-11-17", phrase: "still correct" },
+    userText: "Has Alpha changed?",
+    now: NOW,
+    llm,
+    instructions: "You are a research assistant.",
+    maxSearches: 8,
+    search: async () => [
+      { title: "Alpha", url: "https://alpha.test/pricing", content: "$9" },
+    ],
+  });
+
+  assert.equal(report.fresh[0].status, "not_found");
+  assert.equal(report.fresh[0].url, null);
+  assert.doesNotMatch(report.answer, /changed to \$9/);
+  // No ledger write claiming a change: the old claim stays open, nothing is
+  // inserted or superseded, and the only verification is the not_found one.
+  assert.equal(report.writeBack.inserted, 0);
+  assert.equal(report.writeBack.superseded, 0);
+  assert.equal(openClaim(db, "s", "Alpha", "price")?.value, "$10");
+  const verifications = verificationsForClaim(db, "s", claim.id);
+  assert.equal(verifications.length, 1);
+  assert.equal(verifications[0].result, "not_found");
   db.close();
 });

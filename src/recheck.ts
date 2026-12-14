@@ -10,7 +10,7 @@ import { CLAIM_LIMITS, recordClaims } from "./claims.js";
 import { attributeTokens, SIBLING_CONCEPTS, sameAttribute } from "./concepts.js";
 import { localDateInTz } from "./dates.js";
 import type { RecheckIntent } from "./detect.js";
-import type { Llm, LlmCall, PromptMessage, StopReason, Usage } from "./llm.js";
+import type { Llm, LlmCall, PromptMessage, StopReason, TurnResult, Usage } from "./llm.js";
 import type { SearchResult } from "./search.js";
 import { clip } from "./text.js";
 import { sourcesSection, stripCitations, urlsIn } from "./sources.js";
@@ -362,11 +362,20 @@ export async function extractFreshValues(
         }
       : null;
 
+    const url = result.url ? allowed.get(canonicalUrl(result.url)) ?? null : null;
+    // A change without a retrieved URL is not usable evidence: the module's
+    // own constraint says so, and `coversSubject` requires a URL beside a
+    // model-stated change. Downgrade in code so the diff, the answer and the
+    // ledger never claim a change the sources did not actually carry (F5c).
+    const status: FreshStatus =
+      result.status === "changed" && !url ? "not_found" : result.status;
+
     byId.set(result.claimId, {
       ...result,
       value: clip(result.value ?? "", CLAIM_LIMITS.value),
       quote: result.quote ? clip(result.quote, CLAIM_LIMITS.quote) : null,
-      url: result.url ? allowed.get(canonicalUrl(result.url)) ?? null : null,
+      url,
+      status,
       ...(change && change.description ? { notableChange: change } : {}),
     });
   }
@@ -583,7 +592,12 @@ export function writeBack(
 
     for (const claim of claims) {
       const value = byId.get(claim.id);
-      const status: FreshStatus = value?.status ?? "not_found";
+      const rawStatus: FreshStatus = value?.status ?? "not_found";
+      // Defence in depth for the extraction guard above: a changed value
+      // with no retrieved URL must never be written to the ledger as a
+      // change, however the caller produced it (F5c).
+      const status: FreshStatus =
+        rawStatus === "changed" && !value?.url ? "not_found" : rawStatus;
 
       if (status === "changed" && value && value.value) {
         const result = recordClaims(
@@ -749,8 +763,26 @@ export async function recheck(args: {
 
   const llmCalls: LlmCall[] = [];
   const errors: RecheckReport["errors"] = {};
+
+  // Check the all-searches-failed case before extraction (F5b): with zero
+  // successful searches there is nothing to extract from, so the structured
+  // call would be wasted, and no claim was checked — hence no verifications
+  // are written below, exactly as on this path.
+  if (failedSearches === queries.length) {
+    return newReport(intent, {
+      answer: "I could not complete the re-check: every web search failed.",
+      queries,
+      claimsChecked: claims.length,
+      failedSearches,
+      fresh: claims.map(notFound),
+      llmCalls,
+      errors,
+    });
+  }
+
   const extractStart = performance.now();
   let fresh: FreshValue[];
+  let extractionFailed = false;
 
   try {
     const extracted = await extractFreshValues(llm, claims, sources);
@@ -764,21 +796,10 @@ export async function recheck(args: {
   } catch (err) {
     errors.extraction = message(err);
     fresh = claims.map(notFound);
+    extractionFailed = true;
   }
 
   const diff = buildDiff(claims, fresh);
-
-  if (failedSearches === queries.length) {
-    return newReport(intent, {
-      answer: "I could not complete the re-check: every web search failed.",
-      queries,
-      claimsChecked: claims.length,
-      failedSearches,
-      fresh,
-      llmCalls,
-      errors,
-    });
-  }
 
   const input: PromptMessage[] = [
     ...(args.notebookText
@@ -790,21 +811,30 @@ export async function recheck(args: {
   ];
 
   let usedSearch = false;
-  const turn = await llm.turn({
-    instructions,
-    input,
-    search,
-    toolDescription: "Search the web. Not used on a re-check.",
-    // The per-subject searches already ran. Letting the answer call search
-    // again let the model spend its whole budget searching instead of writing
-    // (the brief-1 live failure), so the answer is written from the diff only.
-    maxSteps: 1,
-    useTools: false,
-    onEvent: (event) => {
-      if (event.type === "llm") llmCalls.push(event.call);
-      if (event.type === "tool") usedSearch = true;
-    },
-  });
+  // Guard the answer call the same way extraction is guarded above (F5a): if
+  // it throws, the code-rendered diff below is the answer, rather than the
+  // whole Turn failing on a claim the code has already checked.
+  let turn: TurnResult;
+  try {
+    turn = await llm.turn({
+      instructions,
+      input,
+      search,
+      toolDescription: "Search the web. Not used on a re-check.",
+      // The per-subject searches already ran. Letting the answer call search
+      // again let the model spend its whole budget searching instead of writing
+      // (the brief-1 live failure), so the answer is written from the diff only.
+      maxSteps: 1,
+      useTools: false,
+      onEvent: (event) => {
+        if (event.type === "llm") llmCalls.push(event.call);
+        if (event.type === "tool") usedSearch = true;
+      },
+    });
+  } catch (err) {
+    errors.answer = `${message(err)}; the re-check diff was rendered in code`;
+    turn = { text: "", stopReason: "budget" };
+  }
 
   // Best-effort, same principle as claims.ts: a ledger failure is reported in
   // the trace, never thrown to the user.
@@ -813,17 +843,23 @@ export async function recheck(args: {
     superseded: 0,
     verifications: 0,
   };
-  try {
-    writeBackResult = writeBack(
-      ctx.db,
-      ctx.sessionId,
-      claims,
-      fresh,
-      now,
-      ctx.timeZone
-    );
-  } catch (err) {
-    errors.writeBack = message(err);
+  // A failed extraction means no claim was actually checked, so — like the
+  // all-searches-failed path above — no verifications are written for them
+  // (F5b). The not_found rows in `fresh` still drive an honest diff answer;
+  // they just must not enter the audit trail as checks that never happened.
+  if (!extractionFailed) {
+    try {
+      writeBackResult = writeBack(
+        ctx.db,
+        ctx.sessionId,
+        claims,
+        fresh,
+        now,
+        ctx.timeZone
+      );
+    } catch (err) {
+      errors.writeBack = message(err);
+    }
   }
 
   // Every claim the fresh search could not confirm is unverified: its recorded
@@ -841,12 +877,13 @@ export async function recheck(args: {
       localDate: claim.localDate,
     }));
 
-  // A model can say "answered" with empty text, or can exhaust its one step
-  // without writing. Either way the diff is already computed: render it in code
-  // rather than handing the user a blank reply or a "try again" (F-009/F-013).
+  // A model can say "answered" with empty text, exhaust its one step without
+  // writing, or throw (caught above). Either way the diff is already computed:
+  // render it in code rather than handing the user a blank reply or a
+  // "try again" (F-009/F-013, F5a).
   const empty = turn.text.trim() === "";
   const failed = turn.stopReason === "budget" || empty;
-  if (failed) {
+  if (failed && !errors.answer) {
     errors.answer =
       "the answer model returned no text; the re-check diff was rendered in code";
   }
