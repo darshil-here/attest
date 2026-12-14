@@ -588,6 +588,30 @@ export function createTurn(deps: TurnDeps): RunTurn {
       // A model can return a table on one line. Give the trace, the ledger and
       // the web renderer the row-per-line shape they expect.
       const finalAnswer = expandInlineTables(scoped.answer);
+
+      // `answered` must imply a visible answer: an empty model reply (or a
+      // post-step that emptied it) becomes the budget fallback here, in this
+      // one place, instead of closing the turn with nothing shown.
+      if (finalAnswer.trim() === "") {
+        status(
+          "budget",
+          "No answer text to show; showing a fallback message",
+          "warn"
+        );
+        const answer = budgetAnswer(searches, settings.maxSteps);
+        tracer.log("\nFINAL (incomplete):\n" + answer);
+        return conclude(
+          ctx,
+          tracer,
+          answer,
+          "budget",
+          modelCalls,
+          runStart,
+          now,
+          "fallback"
+        );
+      }
+
       tracer.log("\nFINAL:\n" + finalAnswer);
       if (finalAnswer.trim() !== "") {
         checkpoint();
