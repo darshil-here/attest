@@ -8,7 +8,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CASES, coverage } from "../eval/cases.js";
-import { readEnvFile, runOfflineAll } from "../eval/runner.js";
+import {
+  finalFromTraceLines,
+  parseTraceLines,
+  readEnvFile,
+  readTraceForSession,
+  runOfflineAll,
+} from "../eval/runner.js";
 
 test("every eval case passes its deterministic probe", async () => {
   const results = await runOfflineAll(CASES);
@@ -67,6 +73,74 @@ test("readEnvFile: a missing file falls back to the shell environment", () => {
     SHELL_ONLY: "shell-value",
   });
   assert.equal(merged.SHELL_ONLY, "shell-value");
+});
+
+test("the eval set still holds 24 cases", () => {
+  assert.equal(CASES.length, 24);
+  assert.equal(new Set(CASES.map((c) => c.id)).size, 24, "case ids must be unique");
+});
+
+test("parseTraceLines skips malformed, partial and non-object lines", () => {
+  const text = [
+    JSON.stringify({ type: "run_start", sessionId: "s1" }),
+    "",
+    "   ",
+    '{"type":"final","content":"cut off mid-li', // partial line from a killed process
+    "not json at all",
+    "42",
+    '["an","array"]',
+    "null",
+    JSON.stringify({ type: "final", content: "the answer", answerKind: "model" }),
+  ].join("\n");
+
+  const lines = parseTraceLines(text);
+  assert.deepEqual(
+    lines.map((l) => l.type),
+    ["run_start", "final"]
+  );
+  assert.equal(finalFromTraceLines(lines).content, "the answer");
+  assert.equal(finalFromTraceLines(lines).answerKind, "model");
+  assert.deepEqual(parseTraceLines(""), []);
+});
+
+test("readTraceForSession tolerates bad lines in any file and finds the run", () => {
+  const dir = mkdtempSync(join(tmpdir(), "eval-traces-"));
+  try {
+    // A malformed line in an earlier (alphabetical) file for another session
+    // must not crash the sweep before the matching file is even reached.
+    writeFileSync(
+      join(dir, "a-other.jsonl"),
+      '{"type":"run_start","sessionId":"other"}\n{"type":"final","content":"cut'
+    );
+    writeFileSync(join(dir, "b-run.md"), "# trace\n");
+    writeFileSync(
+      join(dir, "b-run.jsonl"),
+      [
+        JSON.stringify({ type: "run_start", sessionId: "target" }),
+        '{"type":"tool_call","results":[{"url":"https://x.test/p","content":"snippet"}]}',
+        "partial line",
+        JSON.stringify({ type: "final", content: "done", answerKind: "fallback" }),
+      ].join("\n")
+    );
+
+    const trace = readTraceForSession(dir, "target");
+    assert.equal(trace.lines.length, 3);
+    assert.equal(finalFromTraceLines(trace.lines).content, "done");
+    assert.ok(trace.markdownPath?.endsWith("b-run.md"));
+
+    // No matching run: empty lines, but the markdown path is still reported.
+    const missing = readTraceForSession(dir, "nope");
+    assert.deepEqual(missing.lines, []);
+    assert.ok(missing.markdownPath?.endsWith("b-run.md"));
+
+    // No dir at all (CLI exited before tracing): empty, not an exception.
+    assert.deepEqual(readTraceForSession(join(dir, "absent"), "target"), {
+      lines: [],
+      markdownPath: null,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("every live case has a rubric with at least one must", () => {

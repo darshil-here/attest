@@ -1,36 +1,97 @@
 // eval/runner.ts
 //
-// Executes the case set two ways. Offline drives the real pipeline modules with
-// a stub LLM and search (free, deterministic, part of `npm test`). Live runs the
-// real CLI in a throwaway session/database and judges the answer against the
-// case rubric with the model, then writes a markdown report.
+// Executes the case set two ways. Offline drives the real Turn (createTurn,
+// via the shared test harness) with stub model/search/page-fetch adapters and
+// a seeded DB (free, deterministic, part of `npm test`). Live runs the real
+// CLI in a throwaway session/database and judges the answer against the case
+// rubric with the model, then writes a markdown report.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import OpenAI from "openai";
-import type { Llm, Usage } from "../src/llm.js";
+import type { Llm, StructuredRequest, TurnRequest } from "../src/llm.js";
 import { createLlm } from "../src/llm.js";
 import type { SearchResult } from "../src/search.js";
+import type { FetchedPage } from "../src/pages.js";
+import type { RunEvent } from "../src/turn.js";
 import { openDb, saveClaim, saveTurn } from "../src/db.js";
-import type { EvalCase, Observation } from "./cases.js";
-import { NOW } from "./cases.js";
+import { harness, quietly, stubLlm } from "../test/harness.js";
+import type {
+  EvalCase,
+  Observation,
+  ProbeCtx,
+  RunTurnOverrides,
+} from "./cases.js";
+import { IST, NOW } from "./cases.js";
 
-const zeroUsage: Usage = { prompt: 0, completion: 0, total: 0 };
+/** The draft answer the critic saw, for the no-statements fallback below. */
+function answerSection(input: string): string {
+  const match = /ANSWER:\n([\s\S]*?)\n\nSOURCES:/.exec(input);
+  return match ? match[1] : "";
+}
 
-/** A deterministic LLM stub: canned structured data, or a supplied turn result. */
-function stubLlm(testCase: EvalCase): Llm {
-  if (testCase.llm) return testCase.llm;
-  return {
-    structured: async <T>() => ({
-      data: (testCase.structuredResponse ?? {}) as T,
-      usage: zeroUsage,
-    }),
-    turn: async () => ({ text: "", stopReason: "budget" as const }),
+/**
+ * The deterministic model stub for a case. Structured replies come from the
+ * case's per-name map; otherwise each pipeline call gets its empty shape
+ * (no fresh values, no statements — keep the draft, no claims). The turn
+ * reply is the case's draft text; when the case carries search results the
+ * stub model uses its one tool exactly once, as the real loop would.
+ */
+function caseLlm(testCase: EvalCase): Llm {
+  return stubLlm(
+    async (request: TurnRequest) => {
+      const text = testCase.turnText ?? "";
+      if (
+        request.useTools !== false &&
+        (testCase.searchResults !== undefined || testCase.search !== undefined)
+      ) {
+        const query =
+          [...request.input].reverse().find((m) => m.role === "user")
+            ?.content ?? testCase.question;
+        const results = await request.search(query);
+        request.onEvent?.({
+          type: "tool",
+          call: { step: 0, name: "web_search", args: { query }, ms: 0, results },
+        });
+      }
+      return { text, stopReason: testCase.turnStopReason ?? "answered" };
+    },
+    async (request: StructuredRequest) => {
+      const byName = testCase.structured?.[request.name];
+      if (byName !== undefined) {
+        return typeof byName === "function" ? byName(request) : byName;
+      }
+      if (request.name === "grounding_critic") {
+        return { revisedAnswer: answerSection(request.input), statements: [] };
+      }
+      if (request.name === "fresh_values") return { results: [] };
+      if (request.name === "claim_ledger") return { claims: [] };
+      return {};
+    }
+  );
+}
+
+function caseSearch(testCase: EvalCase): (query: string) => Promise<SearchResult[]> {
+  return async (query) => {
+    if (testCase.search) return testCase.search(query);
+    if (typeof testCase.searchResults === "function") {
+      return testCase.searchResults(query);
+    }
+    return testCase.searchResults ?? [];
   };
 }
 
-const stubSearch = async (): Promise<SearchResult[]> => [];
+function caseFetchPages(
+  testCase: EvalCase
+): (urls: string[]) => Promise<FetchedPage[]> {
+  return async (urls) => {
+    if (!testCase.fetchPages) return [];
+    return typeof testCase.fetchPages === "function"
+      ? testCase.fetchPages(urls)
+      : testCase.fetchPages;
+  };
+}
 
 export type OfflineResult = {
   id: string;
@@ -42,19 +103,51 @@ export type OfflineResult = {
   observation: Observation;
 };
 
-/** Run one case against the real modules with everything external stubbed. */
+/**
+ * Run one case through the real Turn with everything external stubbed. The
+ * probe receives the seeded DB plus a `runTurn` that drives createTurn (with
+ * the case's stub adapters, or per-run overrides) and records what crossed
+ * the seams: RunEvents, model requests and search queries.
+ */
 export async function runOffline(testCase: EvalCase): Promise<OfflineResult> {
-  const dir = mkdtempSync(join(tmpdir(), "eval-offline-"));
-  const dbPath = join(dir, "eval.db");
-  const db = openDb(dbPath);
   const sessionId = `eval-${testCase.id}`;
+  const now = testCase.now ?? NOW;
+  const searches: string[] = [];
+  const turnRequests: TurnRequest[] = [];
+  const structuredRequests: StructuredRequest[] = [];
+  const events: RunEvent[] = [];
+
+  const wrapLlm = (llm: Llm): Llm => ({
+    structured: async <T>(request: StructuredRequest) => {
+      structuredRequests.push(request);
+      return llm.structured<T>(request);
+    },
+    turn: async (request: TurnRequest) => {
+      turnRequests.push(request);
+      return llm.turn(request);
+    },
+  });
+  const wrapSearch =
+    (search: (query: string) => Promise<SearchResult[]>) =>
+    async (query: string): Promise<SearchResult[]> => {
+      searches.push(query);
+      return search(query);
+    };
+
+  const h = harness({
+    llm: wrapLlm(testCase.llm ?? caseLlm(testCase)),
+    search: wrapSearch(caseSearch(testCase)),
+    fetchPages: caseFetchPages(testCase),
+    timeZone: IST,
+    now: () => new Date(now.getTime()),
+  });
 
   try {
     for (const seed of testCase.seed?.turns ?? []) {
-      saveTurn(db, { sessionId, ...seed });
+      saveTurn(h.db, { sessionId, ...seed });
     }
     for (const seed of testCase.seed?.claims ?? []) {
-      saveClaim(db, {
+      saveClaim(h.db, {
         sessionId,
         subject: seed.subject,
         attribute: seed.attribute,
@@ -66,15 +159,41 @@ export async function runOffline(testCase: EvalCase): Promise<OfflineResult> {
       });
     }
 
-    const observation = await testCase.probe({
-      db,
+    const runTurn = async (overrides?: RunTurnOverrides) => {
+      const runEvents: RunEvent[] = [];
+      const run = overrides
+        ? h.makeRunTurn({
+            llm: overrides.llm ? wrapLlm(overrides.llm) : undefined,
+            search: overrides.search ? wrapSearch(overrides.search) : undefined,
+            fetchPages: overrides.fetchPages,
+          })
+        : h.runTurn;
+      const result = await run({
+        sessionId,
+        message: testCase.question,
+        command: "eval",
+        onEvent: (event) => {
+          runEvents.push(event);
+          events.push(event);
+        },
+      });
+      return { ...result, events: runEvents };
+    };
+
+    const ctx: ProbeCtx = {
+      db: h.db,
       sessionId,
-      timeZone: "Asia/Kolkata",
-      now: testCase.now ?? NOW,
+      timeZone: IST,
+      now,
       question: testCase.question,
-      llm: stubLlm(testCase),
-      search: stubSearch,
-    });
+      events,
+      searches,
+      turnRequests,
+      structuredRequests,
+      runTurn,
+    };
+
+    const observation = await quietly(async () => testCase.probe(ctx));
 
     return {
       id: testCase.id,
@@ -86,8 +205,7 @@ export async function runOffline(testCase: EvalCase): Promise<OfflineResult> {
       observation,
     };
   } finally {
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
+    h.cleanup();
   }
 }
 
@@ -155,52 +273,83 @@ export type LiveResult = {
   sources: string[];
 };
 
-function readFinalFromTrace(
-  traceDir: string,
-  sessionId: string
-): { content: string; answerKind: string | null } {
-  // A case can exit before writing a trace (a startup failure, a killed
-  // process). The sweep must report that case as failed, not lose the whole
-  // report to ENOENT.
-  if (!existsSync(traceDir)) return { content: "", answerKind: null };
-  const files = readdirSync(traceDir).filter((f) => f.endsWith(".jsonl"));
-  for (const file of files) {
-    const lines = readFileSync(join(traceDir, file), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    if (lines.some((line) => line.type === "run_start" && line.sessionId === sessionId)) {
-      const final = [...lines].reverse().find((line) => line.type === "final");
-      return {
-        content: typeof final?.content === "string" ? final.content : "",
-        answerKind:
-          typeof final?.answerKind === "string" ? final.answerKind : null,
-      };
+export type TraceLine = Record<string, unknown>;
+
+/**
+ * Parse a .jsonl trace tolerantly: blank lines, a partial final line from a
+ * killed process, and any other malformed or non-object line are skipped,
+ * never fatal. One bad line must not lose the whole live sweep.
+ */
+export function parseTraceLines(text: string): TraceLine[] {
+  const lines: TraceLine[] = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line === "") continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        lines.push(parsed as TraceLine);
+      }
+    } catch {
+      // Partial/malformed line: skip it, keep the rest of the trace.
     }
   }
-  return { content: "", answerKind: null };
+  return lines;
 }
 
-/** Read the JSONL trace lines for one run, or [] when it produced no trace. */
-function traceLines(
+export type TraceRead = {
+  lines: TraceLine[];
+  /** First markdown trace in the dir, if any (sorted by name). */
+  markdownPath: string | null;
+};
+
+/**
+ * The one trace reader for live mode: scan the dir once, parse each .jsonl
+ * tolerantly, and return the lines of the run for `sessionId` plus the
+ * markdown trace path. A case can exit before writing a trace (a startup
+ * failure, a killed process, a partial last line); the sweep must report
+ * that case as failed, not lose the report to ENOENT or a JSON.parse throw.
+ */
+export function readTraceForSession(
   traceDir: string,
   sessionId: string
-): Array<Record<string, unknown>> {
-  if (!existsSync(traceDir)) return [];
-  for (const file of readdirSync(traceDir).filter((f) => f.endsWith(".jsonl"))) {
-    const lines = readFileSync(join(traceDir, file), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
+): TraceRead {
+  if (!existsSync(traceDir)) return { lines: [], markdownPath: null };
+  let files: string[];
+  try {
+    files = readdirSync(traceDir).sort();
+  } catch {
+    return { lines: [], markdownPath: null };
+  }
+  const markdown = files.find((f) => f.endsWith(".md"));
+  const markdownPath = markdown ? join(traceDir, markdown) : null;
+  for (const file of files.filter((f) => f.endsWith(".jsonl"))) {
+    let lines: TraceLine[];
+    try {
+      lines = parseTraceLines(readFileSync(join(traceDir, file), "utf8"));
+    } catch {
+      continue;
+    }
     if (
       lines.some(
         (line) => line.type === "run_start" && line.sessionId === sessionId
       )
     ) {
-      return lines;
+      return { lines, markdownPath };
     }
   }
-  return [];
+  return { lines: [], markdownPath };
+}
+
+export function finalFromTraceLines(
+  lines: TraceLine[]
+): { content: string; answerKind: string | null } {
+  const final = [...lines].reverse().find((line) => line.type === "final");
+  return {
+    content: typeof final?.content === "string" ? final.content : "",
+    answerKind:
+      typeof final?.answerKind === "string" ? final.answerKind : null,
+  };
 }
 
 /**
@@ -208,11 +357,9 @@ function traceLines(
  * needs both: "no turns on 3 November" is grounded in an empty recall, and a
  * mustNot about searching chat history can only be checked from the tool log.
  */
-function readMemoryEvidence(
-  traceDir: string,
-  sessionId: string
+export function memoryEvidenceFromTraceLines(
+  lines: TraceLine[]
 ): { dates: string[]; rows: number; claims: number; queries: string[] } {
-  const lines = traceLines(traceDir, sessionId);
   const recall = lines.find((line) => line.type === "recall");
   const queries = lines
     .filter((line) => line.type === "tool_call")
@@ -229,59 +376,44 @@ function readMemoryEvidence(
 }
 
 /** The retrieved snippets, so the judge can tell a sourced claim from a guess. */
-function readSourcesFromTrace(traceDir: string, sessionId: string): string[] {
-  if (!existsSync(traceDir)) return [];
-  const files = readdirSync(traceDir).filter((f) => f.endsWith(".jsonl"));
-  for (const file of files) {
-    const lines = readFileSync(join(traceDir, file), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    if (
-      lines.some(
-        (line) => line.type === "run_start" && line.sessionId === sessionId
-      )
-    ) {
-      // The judge must see the same evidence the agent had. A 600-char cap cut
-      // Tavily snippets mid-list, so values like Supabase's "500 MB RAM" were
-      // below the fold and the judge called them unsupported. Keep the whole
-      // snippet and dedupe by URL, because the same page is often returned by
-      // several searches in one turn.
-      const byUrl = new Map<string, string>();
-      const add = (url: unknown, content: unknown) => {
-        const key = String(url ?? "");
-        if (key === "") return;
-        const text = String(content ?? "");
-        const previous = byUrl.get(key);
-        if (previous === undefined || text.length > previous.length) {
-          byUrl.set(key, text);
-        }
-      };
-      for (const line of lines.filter((l) => l.type === "tool_call")) {
-        for (const result of (line.results ?? []) as Array<Record<string, unknown>>) {
-          add(result.url, result.content);
-        }
-      }
-      // A re-check searches in code rather than through the tool, so its
-      // sources are on the recheck event. Without this the judge sees a
-      // temporal answer with no sources and marks every change unsourced.
-      for (const line of lines.filter((l) => l.type === "recheck")) {
-        for (const result of (line.sources ?? []) as Array<Record<string, unknown>>) {
-          add(result.url, result.content);
-        }
-      }
-      // The critic grades against the snippet plus the fetched page. A page
-      // can state a value the snippet omitted, and the judge needs the same
-      // evidence the guard had.
-      for (const line of lines.filter((l) => l.type === "critic")) {
-        for (const result of (line.sources ?? []) as Array<Record<string, unknown>>) {
-          add(result.url, result.text);
-        }
-      }
-      return [...byUrl.entries()].map(([url, content]) => `${url} ${content}`);
+export function sourcesFromTraceLines(lines: TraceLine[]): string[] {
+  // The judge must see the same evidence the agent had. A 600-char cap cut
+  // Tavily snippets mid-list, so values like Supabase's "500 MB RAM" were
+  // below the fold and the judge called them unsupported. Keep the whole
+  // snippet and dedupe by URL, because the same page is often returned by
+  // several searches in one turn.
+  const byUrl = new Map<string, string>();
+  const add = (url: unknown, content: unknown) => {
+    const key = String(url ?? "");
+    if (key === "") return;
+    const text = String(content ?? "");
+    const previous = byUrl.get(key);
+    if (previous === undefined || text.length > previous.length) {
+      byUrl.set(key, text);
+    }
+  };
+  for (const line of lines.filter((l) => l.type === "tool_call")) {
+    for (const result of (line.results ?? []) as Array<Record<string, unknown>>) {
+      add(result.url, result.content);
     }
   }
-  return [];
+  // A re-check searches in code rather than through the tool, so its
+  // sources are on the recheck event. Without this the judge sees a
+  // temporal answer with no sources and marks every change unsourced.
+  for (const line of lines.filter((l) => l.type === "recheck")) {
+    for (const result of (line.sources ?? []) as Array<Record<string, unknown>>) {
+      add(result.url, result.content);
+    }
+  }
+  // The critic grades against the snippet plus the fetched page. A page
+  // can state a value the snippet omitted, and the judge needs the same
+  // evidence the guard had.
+  for (const line of lines.filter((l) => l.type === "critic")) {
+    for (const result of (line.sources ?? []) as Array<Record<string, unknown>>) {
+      add(result.url, result.text);
+    }
+  }
+  return [...byUrl.entries()].map(([url, content]) => `${url} ${content}`);
 }
 
 /** Run one case through the real CLI, then judge its answer. */
@@ -350,18 +482,18 @@ export async function runLive(
     base.error = err instanceof Error ? err.message.slice(0, 400) : String(err);
   }
 
-  const final = readFinalFromTrace(traceDir, sessionId);
+  // One tolerant scan of the trace dir feeds the answer, the sources and
+  // the memory evidence below.
+  const trace = readTraceForSession(traceDir, sessionId);
+  const final = finalFromTraceLines(trace.lines);
   base.answer = final.content;
   base.answerKind = final.answerKind;
   if (!base.error && final.content === "" && !existsSync(traceDir)) {
     base.error = "the CLI produced no trace; it exited before answering";
   }
-  const traceFile = existsSync(traceDir)
-    ? readdirSync(traceDir).find((f) => f.endsWith(".md"))
-    : undefined;
-  base.trace = traceFile ? join(traceDir, traceFile) : null;
-  base.sources = readSourcesFromTrace(traceDir, sessionId);
-  const memory = readMemoryEvidence(traceDir, sessionId);
+  base.trace = trace.markdownPath;
+  base.sources = sourcesFromTraceLines(trace.lines);
+  const memory = memoryEvidenceFromTraceLines(trace.lines);
 
   const rubricText =
     "MUST:\n" +
