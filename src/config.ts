@@ -14,6 +14,7 @@ export type Config = {
   maxSteps: number;
   maxRecheckSearches: number;
   maxPageFetches: number;
+  port: number;
 };
 
 function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
@@ -41,6 +42,19 @@ function positiveInt(
   return value;
 }
 
+function portValue(env: NodeJS.ProcessEnv, fallback: number): number {
+  const raw = env.PORT;
+  if (raw === undefined) return fallback;
+
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error(
+      `PORT must be an integer between 1 and 65535, got ${raw}`
+    );
+  }
+  return value;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const config: Config = {
     model: requireEnv(env, "MODEL"),
@@ -53,6 +67,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxSteps: positiveInt(env, "MAX_STEPS", 5),
     maxRecheckSearches: positiveInt(env, "MAX_RECHECK_SEARCHES", 12),
     maxPageFetches: positiveInt(env, "MAX_PAGE_FETCHES", 6),
+    port: portValue(env, 3000),
   };
 
   // Fail before the first turn, not halfway through an answer.

@@ -1,8 +1,10 @@
 // A thin local web front end for the agent. It adds no behavior of its own:
 // every chat request is one `runTurn` call, and its events are written out as
-// server-sent events. `agent.ts` is imported dynamically in the entry block so
-// that `createApp` can be tested without model or search keys.
+// server-sent events. `agent.ts` constructs nothing at import — its runtime
+// is built lazily by `createRuntime` in the entry block — so `createApp` can
+// be tested without model or search keys and no dynamic import is needed.
 import "./env.js";
+import { createRuntime, type Runtime } from "./agent.js";
 import { createReadStream, realpathSync } from "node:fs";
 import {
   createServer,
@@ -302,9 +304,9 @@ function isEntryPoint(): boolean {
 }
 
 if (isEntryPoint()) {
-  let agent: typeof import("./agent.js");
+  let runtime: Runtime;
   try {
-    agent = await import("./agent.js");
+    runtime = createRuntime();
   } catch (err) {
     // The common failure is a missing key. Print the message, not a stack.
     console.error(
@@ -314,14 +316,14 @@ if (isEntryPoint()) {
   }
 
   const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-  const port = Number(process.env.PORT ?? 3000);
-  const db = agent.getDb();
+  const port = runtime.config.port;
+  const db = runtime.getDb();
 
   const server = createApp({
     db,
-    timeZone: agent.config.timeZone,
-    defaultSessionId: agent.config.sessionId,
-    runTurn: agent.runTurn,
+    timeZone: runtime.config.timeZone,
+    defaultSessionId: runtime.config.sessionId,
+    runTurn: runtime.runTurn,
     webDir: join(root, "web"),
     phoneImagePath: join(root, "iPhoneMockup.png"),
   });

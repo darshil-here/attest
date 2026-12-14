@@ -23,6 +23,7 @@ test("the required keys are read and the rest default", () => {
   assert.equal(config.maxSteps, 5);
   assert.equal(config.maxRecheckSearches, 12);
   assert.equal(config.maxPageFetches, 6);
+  assert.equal(config.port, 3000);
 });
 
 test("every optional key overrides its default", () => {
@@ -35,6 +36,7 @@ test("every optional key overrides its default", () => {
     MAX_STEPS: "9",
     MAX_RECHECK_SEARCHES: "2",
     MAX_PAGE_FETCHES: "3",
+    PORT: "8080",
   });
 
   assert.equal(config.sessionId, "session-1");
@@ -44,6 +46,19 @@ test("every optional key overrides its default", () => {
   assert.equal(config.maxSteps, 9);
   assert.equal(config.maxRecheckSearches, 2);
   assert.equal(config.maxPageFetches, 3);
+  assert.equal(config.port, 8080);
+});
+
+test("PORT must be an integer in the listen range, never NaN", () => {
+  for (const bad of ["abc", "", "0", "-1", "65536", "2.5", "3000x"]) {
+    assert.throws(
+      () => loadConfig({ ...REQUIRED, PORT: bad }),
+      /PORT/,
+      `PORT=${JSON.stringify(bad)} should fail`
+    );
+  }
+  assert.equal(loadConfig({ ...REQUIRED, PORT: "1" }).port, 1);
+  assert.equal(loadConfig({ ...REQUIRED, PORT: "65535" }).port, 65535);
 });
 
 test("a missing required key fails at startup", () => {
