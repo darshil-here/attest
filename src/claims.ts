@@ -12,7 +12,7 @@ import type Database from "better-sqlite3";
 import type { Claim } from "./db.js";
 import { closeClaim, openClaim, saveClaim } from "./db.js";
 import { localDateInTz } from "./dates.js";
-import { anchorAttribute, SIBLING_CONCEPTS } from "./concepts.js";
+import { anchorAttribute, claimKey, SIBLING_CONCEPTS } from "./concepts.js";
 import type { Llm, Usage } from "./llm.js";
 import type { SearchResult } from "./search.js";
 import { createSourceResolver } from "./retrieved.js";
@@ -98,6 +98,18 @@ const CLAIMS_SCHEMA = {
 };
 
 /**
+ * Deterministic value normalisation for equality only (S12): trim, collapse
+ * internal whitespace, lowercase — so "10 GB" re-observed as "10  gb" is the
+ * same value (unchanged), not a supersede. The stored value is never
+ * rewritten; normalisation is purely how `recordClaims` and the sanitiser
+ * dedupe compare two values. Subject/attribute identity is `claimKey`
+ * (concepts.ts); values are compared, not keyed.
+ */
+function normalisedValue(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/**
  * Defensive cleanup, now with verbatim verification (F7/S7b, decision D3):
  * the model can't invent a URL we did not retrieve, can't emit empty
  * fields, and can't repeat the same claim three times. Length caps stop a
@@ -150,7 +162,9 @@ function sanitise(
       continue;
     }
 
-    const key = `${subject}|${attribute}|${value}`.toLowerCase();
+    // Dedupe identity is the claim key (S12): case/punctuation variants of
+    // subject+attribute are the same claim, so the first spelling wins.
+    const key = `${claimKey(subject, attribute)}|${normalisedValue(value)}`;
     if (seen.has(key)) continue;
     seen.add(key);
 
@@ -207,11 +221,13 @@ export type RecordResult = {
 };
 
 /**
- * Reconcile extracted claims with the open ledger.
+ * Reconcile extracted claims with the open ledger. Identity is the claim
+ * key (S12): case/punctuation variants of subject+attribute resolve to the
+ * same open claim.
  *
- * - same subject+attribute+value -> no-op (idempotent, re-observation)
- * - same subject+attribute, new value -> close old row, insert new one
- * - no open row -> insert new one
+ * - same claim key, same value (normalised) -> no-op (idempotent)
+ * - same claim key, new value -> close old row, insert new one
+ * - no open row for the key -> insert new one
  *
  * `valid_from` defaults to the observed local date: without a source-published
  * date we cannot claim to know when a fact became true, only when we saw it.
@@ -238,7 +254,10 @@ export function recordClaims(
     for (const claim of extracted) {
       const existing = openClaim(db, sessionId, claim.subject, claim.attribute);
 
-      if (existing && existing.value === claim.value) {
+      if (
+        existing &&
+        normalisedValue(existing.value) === normalisedValue(claim.value)
+      ) {
         unchanged++;
         claims.push(existing);
         continue;

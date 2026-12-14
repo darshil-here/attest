@@ -7,7 +7,12 @@ import type Database from "better-sqlite3";
 import type { Claim, SessionContext } from "./db.js";
 import { claimsForDate, saveVerification } from "./db.js";
 import { CLAIM_LIMITS, recordClaims } from "./claims.js";
-import { attributeTokens, SIBLING_CONCEPTS, sameAttribute } from "./concepts.js";
+import {
+  attributeTokens,
+  SIBLING_CONCEPTS,
+  sameAttribute,
+  subjectKey,
+} from "./concepts.js";
 import { localDateInTz } from "./dates.js";
 import type { RecheckIntent } from "./detect.js";
 import type { Llm, LlmCall, PromptMessage, StopReason, TurnResult, Usage } from "./llm.js";
@@ -86,8 +91,11 @@ export function buildQueries(claims: Claim[]): string[] {
     if (!isCheckable(claim)) continue;
     const subject = claim.subject.trim();
     const attribute = claim.attribute.trim();
-    if (seen.has(subject)) continue;
-    seen.add(subject);
+    // Dedupe by subject key (S12): spelling variants of one subject are one
+    // search, even though the query itself keeps the first claim's wording.
+    const key = subjectKey(claim.subject);
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(`${subject} ${attribute}`.trim());
   }
   return out;
@@ -105,8 +113,10 @@ export function buildChangeQueries(claims: Claim[], date: string): string[] {
   for (const claim of claims) {
     if (!isCheckable(claim)) continue;
     const subject = claim.subject.trim();
-    if (seen.has(subject)) continue;
-    seen.add(subject);
+    // Same subject-key dedupe as buildQueries (S12).
+    const key = subjectKey(claim.subject);
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(
       `${subject} changelog OR release notes OR new features since ${date}`
     );

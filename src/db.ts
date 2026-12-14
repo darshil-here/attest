@@ -13,6 +13,7 @@
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { attributeKey, claimKey, subjectKey } from "./concepts.js";
 import { localDateInTz } from "./dates.js";
 
 /** Which conversation is being read and written, and in which timezone. */
@@ -40,6 +41,10 @@ export type Claim = {
   sessionId: string;
   subject: string;
   attribute: string;
+  /** Deterministic identity keys (v4, S12/F6) — see concepts.ts `claimKey`. */
+  subjectKey: string;
+  attributeKey: string;
+  claimKey: string;
   value: string;
   url: string | null;
   quote: string | null;
@@ -50,9 +55,19 @@ export type Claim = {
   supersededBy: number | null;
 };
 
+/**
+ * Key columns are derived from subject+attribute inside `saveClaim`, never
+ * supplied by callers — there is exactly one place identity is computed.
+ */
 export type NewClaim = Omit<
   Claim,
-  "id" | "validFrom" | "validUntil" | "supersededBy"
+  | "id"
+  | "validFrom"
+  | "validUntil"
+  | "supersededBy"
+  | "subjectKey"
+  | "attributeKey"
+  | "claimKey"
 > & {
   /** Defaults to localDate when not supplied by an explicit source date. */
   validFrom?: string;
@@ -73,7 +88,7 @@ export type Verification = {
 
 export type NewVerification = Omit<Verification, "id">;
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 const MIGRATIONS: Record<number, string> = {
   1: `
@@ -91,12 +106,19 @@ const MIGRATIONS: Record<number, string> = {
   // A claim is an answer's checkable fact, versioned by validity interval.
   // We never overwrite a value: a new observation closes the old row
   // (valid_until, superseded_by) and inserts a new one. That chain is the diff.
+  // The *_key columns are the v4 identity keys (S12): fresh databases create
+  // the v4 shape directly here; pre-v4 databases gain the columns (and a
+  // backfill) from migrateToV4 below. They stay nullable so unmigrated rows
+  // are recognisable; saveClaim always writes them.
   2: `
     CREATE TABLE claims (
       id            INTEGER PRIMARY KEY AUTOINCREMENT,
       session_id    TEXT    NOT NULL,
       subject       TEXT    NOT NULL,
       attribute     TEXT    NOT NULL,
+      subject_key   TEXT,
+      attribute_key TEXT,
+      claim_key     TEXT,
       value         TEXT    NOT NULL,
       url           TEXT,
       quote         TEXT,
@@ -128,6 +150,54 @@ const MIGRATIONS: Record<number, string> = {
   `,
 };
 
+/**
+ * v4 (S12/F6): persisted claim-identity keys. This step is code, not a SQL
+ * string, because the backfill must compute `claimKey` (concepts.ts) — a
+ * normalisation SQLite cannot express. Pre-v4 databases gain the columns by
+ * ALTER and every existing row is backfilled with the same key a fresh
+ * `saveClaim` would write, so normalised lookups find pre-migration rows.
+ * Fresh databases already created the columns (see migration 2) and simply
+ * gain the key indexes here. Runs inside the migration transaction.
+ */
+function migrateToV4(db: Database.Database): void {
+  const columns = new Set(
+    (db.pragma("table_info(claims)") as Array<{ name: string }>).map(
+      (column) => column.name
+    )
+  );
+  for (const column of ["subject_key", "attribute_key", "claim_key"]) {
+    if (!columns.has(column)) {
+      db.exec(`ALTER TABLE claims ADD COLUMN ${column} TEXT`);
+    }
+  }
+
+  const stale = db
+    .prepare(
+      `SELECT id, subject, attribute FROM claims
+       WHERE subject_key IS NULL OR attribute_key IS NULL OR claim_key IS NULL`
+    )
+    .all() as Array<{ id: number; subject: string; attribute: string }>;
+  const backfill = db.prepare(
+    `UPDATE claims SET subject_key = ?, attribute_key = ?, claim_key = ?
+     WHERE id = ?`
+  );
+  for (const row of stale) {
+    backfill.run(
+      subjectKey(row.subject),
+      attributeKey(row.attribute),
+      claimKey(row.subject, row.attribute),
+      row.id
+    );
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS claims_key_open
+      ON claims(session_id, claim_key, valid_until);
+    CREATE INDEX IF NOT EXISTS claims_subject_key
+      ON claims(session_id, subject_key, id);
+  `);
+}
+
 export function openDb(path: string): Database.Database {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
 
@@ -144,7 +214,10 @@ export function openDb(path: string): Database.Database {
   }
   for (let next = version + 1; next <= SCHEMA_VERSION; next++) {
     db.transaction(() => {
-      db.exec(MIGRATIONS[next]);
+      // v4 needs the claimKey backfill, so it is a function, not SQL in the
+      // table above; every other version is a plain SQL migration string.
+      if (next === 4) migrateToV4(db);
+      else db.exec(MIGRATIONS[next]);
       db.pragma(`user_version = ${next}`);
     })();
   }
@@ -308,6 +381,11 @@ type ClaimRow = {
   session_id: string;
   subject: string;
   attribute: string;
+  // Nullable in storage (see migration 2): a row that somehow carries no
+  // key is keyed on read, from the same normalisation, never left blank.
+  subject_key: string | null;
+  attribute_key: string | null;
+  claim_key: string | null;
   value: string;
   url: string | null;
   quote: string | null;
@@ -324,6 +402,9 @@ function toClaim(row: ClaimRow): Claim {
     sessionId: row.session_id,
     subject: row.subject,
     attribute: row.attribute,
+    subjectKey: row.subject_key ?? subjectKey(row.subject),
+    attributeKey: row.attribute_key ?? attributeKey(row.attribute),
+    claimKey: row.claim_key ?? claimKey(row.subject, row.attribute),
     value: row.value,
     url: row.url,
     quote: row.quote,
@@ -339,15 +420,18 @@ export function saveClaim(db: Database.Database, claim: NewClaim): Claim {
   const row = db
     .prepare(
       `INSERT INTO claims
-        (session_id, subject, attribute, value, url, quote,
-         observed_at, local_date, valid_from)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (session_id, subject, attribute, subject_key, attribute_key, claim_key,
+         value, url, quote, observed_at, local_date, valid_from)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING *`
     )
     .get(
       claim.sessionId,
       claim.subject,
       claim.attribute,
+      subjectKey(claim.subject),
+      attributeKey(claim.attribute),
+      claimKey(claim.subject, claim.attribute),
       claim.value,
       claim.url,
       claim.quote,
@@ -359,7 +443,12 @@ export function saveClaim(db: Database.Database, claim: NewClaim): Claim {
   return toClaim(row);
 }
 
-/** The currently-believed value for one subject/attribute, or null. */
+/**
+ * The currently-believed value for one subject/attribute, or null. Matched
+ * by claim key (S12): case/punctuation/whitespace variants of the spellings
+ * resolve to the same open claim, so a re-recording supersedes it instead
+ * of opening a parallel belief.
+ */
 export function openClaim(
   db: Database.Database,
   sessionId: string,
@@ -369,11 +458,11 @@ export function openClaim(
   const row = db
     .prepare(
       `SELECT * FROM claims
-       WHERE session_id = ? AND subject = ? AND attribute = ?
+       WHERE session_id = ? AND claim_key = ?
          AND valid_until IS NULL
        ORDER BY id DESC LIMIT 1`
     )
-    .get(sessionId, subject, attribute) as ClaimRow | undefined;
+    .get(sessionId, claimKey(subject, attribute)) as ClaimRow | undefined;
   return row ? toClaim(row) : null;
 }
 
@@ -390,7 +479,13 @@ export function closeClaim(
   ).run(validUntil, supersededBy, id);
 }
 
-/** Every claim observed on a local date, oldest first. */
+/**
+ * The latest belief per claim key among the claims observed on a local
+ * date, oldest first. A same-day supersede leaves both rows on that date;
+ * without the per-key MAX(id) the re-check would compare against the
+ * already-superseded wording as if it were a second current belief (S12).
+ * Rows from other dates are untouched: each date keeps its own latest.
+ */
 export function claimsForDate(
   db: Database.Database,
   sessionId: string,
@@ -400,13 +495,22 @@ export function claimsForDate(
     db
       .prepare(
         `SELECT * FROM claims
-         WHERE session_id = ? AND local_date = ? ORDER BY id ASC`
+         WHERE session_id = ? AND local_date = ?
+           AND id IN (
+             SELECT MAX(id) FROM claims
+             WHERE session_id = ? AND local_date = ?
+             GROUP BY claim_key
+           )
+         ORDER BY id ASC`
       )
-      .all(sessionId, localDate) as ClaimRow[]
+      .all(sessionId, localDate, sessionId, localDate) as ClaimRow[]
   ).map(toClaim);
 }
 
-/** All versions of a claim, oldest first — the chain a diff is read from. */
+/**
+ * All versions of a subject's claims, oldest first — the chain a diff is
+ * read from. Matched by subject key, so the chain spans spelling variants.
+ */
 export function claimsBySubject(
   db: Database.Database,
   sessionId: string,
@@ -416,9 +520,9 @@ export function claimsBySubject(
     db
       .prepare(
         `SELECT * FROM claims
-         WHERE session_id = ? AND subject = ? ORDER BY id ASC`
+         WHERE session_id = ? AND subject_key = ? ORDER BY id ASC`
       )
-      .all(sessionId, subject) as ClaimRow[]
+      .all(sessionId, subjectKey(subject)) as ClaimRow[]
   ).map(toClaim);
 }
 

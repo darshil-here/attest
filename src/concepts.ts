@@ -55,6 +55,68 @@ export function attributeTokens(attribute: string): string[] {
   );
 }
 
+/**
+ * Claim identity (S12, audit F6): ONE deterministic normalisation for the
+ * subject and the attribute of a ledger claim, built on `attributeTokens`
+ * above so extraction, ledger keying and re-check enforcement share a single
+ * tokenisation. Deterministic only — no semantic alias merging or guessing:
+ * "nodejs" never becomes "node js", and "stable" never becomes "LTS" here.
+ *
+ * Rules:
+ *  - case-insensitive (tokens are lowercased);
+ *  - every run of characters outside [a-z0-9] is a separator, so trailing
+ *    punctuation, hyphens ("long-term") and extra whitespace vanish, and
+ *    "Node.js" keys identically to "node js";
+ *  - word order and repetition do not matter: the key is the sorted set of
+ *    tokens, the same set semantics `sameAttribute` compares with;
+ *  - text with no ASCII word tokens (punctuation-only, or non-ASCII text the
+ *    tokenizer cannot see) falls back to trimmed, whitespace-collapsed
+ *    lowercase, so distinct texts do not all collapse to "".
+ *
+ * How the identity notions converge:
+ *  - Extraction anchoring runs first: `anchorAttribute` rewrites a sibling
+ *    the source prefers to the sibling the question used ("latest LTS
+ *    release" under a "stable" question becomes "latest stable release"),
+ *    so the anchored attribute keys identically to one recorded with the
+ *    question's wording. Without a question there is no anchoring and
+ *    "stable"/"LTS" stay distinct keys — exactly what `sameAttribute`'s
+ *    contradiction check requires. Sibling tokens are never merged by the
+ *    key itself.
+ *  - Ledger keying is exact equality on this key (persisted as v4 key
+ *    columns in db.ts): a re-recording under a variant spelling finds the
+ *    same open claim and supersedes it instead of opening a parallel one.
+ *  - `sameAttribute` (re-check enforcement) is deliberately looser in ONE
+ *    respect: subset matching. A source describing "stable release" still
+ *    verifies a recorded "latest stable release", because the recorded
+ *    wording is more specific, not different. Subset inclusion is not an
+ *    equivalence relation, so it cannot serve as a stored key — the key
+ *    demands the exact normalised token set. Both rules share the
+ *    tokenisation and the sibling-contradiction test, so the only remaining
+ *    difference is that deliberate subset tolerance at enforcement time.
+ */
+export function identityKey(text: string): string {
+  const tokens = attributeTokens(text);
+  if (tokens.length === 0) {
+    return text.trim().toLowerCase().replace(/\s+/g, " ");
+  }
+  return [...new Set(tokens)].sort().join(" ");
+}
+
+/** Normalised identity of a claim subject. */
+export function subjectKey(subject: string): string {
+  return identityKey(subject);
+}
+
+/** Normalised identity of a claim attribute. */
+export function attributeKey(attribute: string): string {
+  return identityKey(attribute);
+}
+
+/** The ledger identity of one claim: normalised subject + attribute. */
+export function claimKey(subject: string, attribute: string): string {
+  return `${subjectKey(subject)}|${attributeKey(attribute)}`;
+}
+
 function contradicts(a: string, b: string): boolean {
   return FAMILIES.some((family) => {
     const inA = family.find((concept) => concept.pattern.test(a));
