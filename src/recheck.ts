@@ -15,6 +15,7 @@ import type { SearchFn, SearchResult } from "./search.js";
 import { clip } from "./text.js";
 import { sourcesSection, stripCitations, urlsIn } from "./sources.js";
 import { guardUnverified } from "./unverified.js";
+import { splitSegments } from "./segments.js";
 import { isVerbatimQuote } from "./support.js";
 import { canonicalUrl } from "./url.js";
 
@@ -519,9 +520,14 @@ export function coversSubject(
   subjects: string[] = [subject]
 ): boolean {
   const name = subject.toLowerCase();
-  const clauses = answer
-    .split(/(?<=[.!?;])\s+|\n+/)
-    .map((clause) => clause.replace(/^\s*[-*]\s*/, ""));
+  // Clause cuts come from the shared segmenter (sentence, clause and newline
+  // boundaries); only the bullet-prefix strip remains local policy.
+  const clauses = splitSegments(answer, {
+    clauses: true,
+    newlineBoundary: true,
+  }).segments.map((segment) =>
+    segment.text.replace(/^\s*[-*]\s*/, "")
+  );
   return clauses.some((clause) => {
     const lower = clause.toLowerCase();
     if (!lower.includes(name)) return false;

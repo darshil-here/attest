@@ -6,6 +6,7 @@
 // that, so the rule is enforced after the answer instead of trusted to a prompt.
 // Same contract as scope.ts and calibration.ts: pure, best-effort, traced.
 import { clip } from "./text.js";
+import { mapSegments } from "./segments.js";
 
 export type UnverifiedClaim = {
   subject: string;
@@ -16,7 +17,7 @@ export type UnverifiedClaim = {
 
 export type UnverifiedResult = { answer: string; rewritten: string[] };
 
-const SENTENCE = /(?<=[.!?])\s+/;
+// Sentence cuts come from segments.ts; separators are preserved on rewrite.
 
 // Two patterns decide whether a sentence needs rewriting:
 //   HEDGE    — already honest, leave it alone;
@@ -53,23 +54,18 @@ export function guardUnverified(
   const checkable = unverified.filter((claim) => claim.value.trim() !== "");
   if (checkable.length === 0) return { answer, rewritten: [] };
 
-  const parts = answer.split(SENTENCE);
-  const kept: string[] = [];
   const rewritten: string[] = [];
-
-  for (const part of parts) {
+  const { answer: mapped, changed } = mapSegments(answer, {}, (segment) => {
+    const part = segment.text;
     const lower = part.toLowerCase();
     const hit = checkable.find((claim) =>
       lower.includes(claim.value.toLowerCase())
     );
-    if (!hit || HEDGE.test(part) || !CURRENT.test(part)) {
-      kept.push(part);
-      continue;
-    }
-    kept.push(rewriteValue(hit));
+    if (!hit || HEDGE.test(part) || !CURRENT.test(part)) return undefined;
     rewritten.push(part);
-  }
+    return rewriteValue(hit);
+  });
 
-  if (rewritten.length === 0) return { answer, rewritten: [] };
-  return { answer: kept.join(" ").trim(), rewritten };
+  if (!changed) return { answer, rewritten: [] };
+  return { answer: mapped, rewritten };
 }
