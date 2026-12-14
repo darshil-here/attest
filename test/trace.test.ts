@@ -3,11 +3,13 @@
 // here instead of surprising a reader after a run.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Tracer } from "../src/trace.js";
+import { format } from "node:util";
+import { Tracer, type TracerOptions } from "../src/trace.js";
 import type { GroundResult } from "../src/critic.js";
+import type { RecheckReport } from "../src/recheck.js";
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), "trace-test-"));
@@ -22,6 +24,28 @@ const START = {
   timeZone: "Asia/Kolkata",
 };
 
+const SILENT: TracerOptions = { log: () => {} };
+
+function recheckReport(overrides: Partial<RecheckReport> = {}): RecheckReport {
+  return {
+    answer: "",
+    answerKind: "fallback",
+    stopReason: "answered",
+    intent: { date: "2026-11-03", phrase: "still correct" },
+    queries: [],
+    claimsChecked: 0,
+    failedSearches: 0,
+    writeBack: { inserted: 0, superseded: 0, verifications: 0 },
+    usedSearch: false,
+    fresh: [],
+    sources: [],
+    guard: { rewritten: [] },
+    llmCalls: [],
+    errors: {},
+    ...overrides,
+  };
+}
+
 const EXTRACT_CALL = {
   label: "extract",
   step: null,
@@ -32,16 +56,9 @@ const EXTRACT_CALL = {
 test("calibration rewrites render in the trace", () => {
   const dir = tempDir();
   try {
-    const tracer = new Tracer("test", dir);
+    const tracer = new Tracer("test", dir, SILENT);
     tracer.calibration({ rewritten: ["The plan is permanent."] });
-    const original = console.log;
-    console.log = () => {};
-    let path: string;
-    try {
-      path = tracer.flush();
-    } finally {
-      console.log = original;
-    }
+    const path = tracer.flush();
     const text = readFileSync(path, "utf8");
     assert.match(text, /## Calibration/);
     assert.match(text, /calibration_rewrites: 1/);
@@ -53,7 +70,7 @@ test("calibration rewrites render in the trace", () => {
 test("critic and scope phases render in the trace", () => {
   const dir = tempDir();
   try {
-    const tracer = new Tracer("test", dir);
+    const tracer = new Tracer("test", dir, SILENT);
     const ground: GroundResult = {
       answer: "revised",
       statements: 3,
@@ -78,14 +95,7 @@ test("critic and scope phases render in the trace", () => {
     };
     tracer.critic(ground);
     tracer.scope({ removed: ["the 27.x line is Alpha."] });
-    const original = console.log;
-    console.log = () => {};
-    let path: string;
-    try {
-      path = tracer.flush();
-    } finally {
-      console.log = original;
-    }
+    const path = tracer.flush();
     const text = readFileSync(path, "utf8");
     assert.match(text, /## Grounding critic/);
     assert.match(text, /## Scope/);
@@ -104,16 +114,14 @@ test("critic and scope phases render in the trace", () => {
 test("a finished run renders its phases and an ok verdict", () => {
   const dir = tempDir();
   try {
-    const tracer = new Tracer("What is the latest stable release?", dir);
+    const logged: string[] = [];
+    const tracer = new Tracer("What is the latest stable release?", dir, {
+      log: (...args: unknown[]) => logged.push(format(...args)),
+    });
     tracer.runStart(START);
 
-    const original = console.log;
-    console.log = () => {};
-    try {
-      tracer.log("searching for %s", "node");
-    } finally {
-      console.log = original;
-    }
+    tracer.log("searching for %s", "node");
+    assert.deepEqual(logged, ["searching for node"]);
 
     tracer.llmCall(EXTRACT_CALL);
     tracer.toolCall({
@@ -125,31 +133,31 @@ test("a finished run renders its phases and an ok verdict", () => {
         { title: "Node", url: "https://nodejs.org", content: "v26 stable" },
       ],
     });
-    tracer.recheck({
-      intent: { date: "2026-11-03", phrase: "still correct" },
-      queries: ["node release"],
-      claimsChecked: 1,
-      failedSearches: 0,
-      usedSearch: true,
-      writeBack: { inserted: 0, superseded: 0, verifications: 1 },
-      fresh: [
-        {
-          claimId: 1,
-          value: "v26",
-          url: "https://nodejs.org",
-          status: "unchanged",
-        },
-      ],
-      errors: {},
-      sources: [
-        {
-          title: "Node downloads",
-          url: "https://nodejs.org",
-          content: "v26 is the latest LTS",
-        },
-      ],
-      answerKind: "fallback",
-    });
+    tracer.recheck(
+      recheckReport({
+        queries: ["node release"],
+        claimsChecked: 1,
+        usedSearch: true,
+        writeBack: { inserted: 0, superseded: 0, verifications: 1 },
+        fresh: [
+          {
+            claimId: 1,
+            value: "v26",
+            url: "https://nodejs.org",
+            quote: "v26 is the latest LTS",
+            status: "unchanged",
+          },
+        ],
+        sources: [
+          {
+            title: "Node downloads",
+            url: "https://nodejs.org",
+            content: "v26 is the latest LTS",
+          },
+        ],
+        answerKind: "fallback",
+      })
+    );
     tracer.final({
       steps: 2,
       content: "v26 is stable.",
@@ -182,27 +190,18 @@ test("a finished run renders its phases and an ok verdict", () => {
 test("unverified rewrites render in the trace", () => {
   const dir = tempDir();
   try {
-    const tracer = new Tracer("Has pricing changed?", dir);
-    tracer.recheck({
-      intent: { date: "2026-11-10", phrase: "changed since" },
-      queries: ["Postgres hosting price"],
-      claimsChecked: 1,
-      failedSearches: 0,
-      usedSearch: false,
-      writeBack: { inserted: 0, superseded: 0, verifications: 1 },
-      fresh: [],
-      errors: {},
-      guard: { rewritten: ["The current price is still $19/month."] },
-    });
+    const tracer = new Tracer("Has pricing changed?", dir, SILENT);
+    tracer.recheck(
+      recheckReport({
+        intent: { date: "2026-11-10", phrase: "changed since" },
+        queries: ["Postgres hosting price"],
+        claimsChecked: 1,
+        writeBack: { inserted: 0, superseded: 0, verifications: 1 },
+        guard: { rewritten: ["The current price is still $19/month."] },
+      })
+    );
 
-    const original = console.log;
-    console.log = () => {};
-    let path: string;
-    try {
-      path = tracer.flush();
-    } finally {
-      console.log = original;
-    }
+    const path = tracer.flush();
     const text = readFileSync(path, "utf8");
     assert.match(text, /recheck_rewrites: 1/);
     assert.match(text, /## Unverified claims/);
@@ -215,10 +214,10 @@ test("unverified rewrites render in the trace", () => {
 test("an exhausted loop and a thrown error change the verdict", () => {
   const dir = tempDir();
   try {
-    const tracer = new Tracer("Search forever", dir);
+    const tracer = new Tracer("Search forever", dir, SILENT);
     tracer.runStart(START);
 
-    const budget = new Tracer("Search until the budget runs out", dir);
+    const budget = new Tracer("Search until the budget runs out", dir, SILENT);
     budget.runStart(START);
     budget.final({ steps: 1, content: "", totalMs: 10, stopReason: "budget" });
     const budgetMarkdown = readFileSync(budget.flush(), "utf8");
@@ -237,6 +236,116 @@ test("an exhausted loop and a thrown error change the verdict", () => {
 
     assert.match(errorMarkdown, /verdict: error/);
     assert.match(errorMarkdown, /Tavily 500/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("two same-question traces in the same second flush to distinct intact files", () => {
+  const dir = tempDir();
+  try {
+    const first = new Tracer("What is the latest stable release?", dir, SILENT);
+    const second = new Tracer("What is the latest stable release?", dir, SILENT);
+    first.runStart({ ...START, sessionId: "session-a" });
+    second.runStart({ ...START, sessionId: "session-b" });
+    first.log("first answer");
+    second.log("second answer");
+    first.final({
+      steps: 1,
+      content: "first answer",
+      answerKind: "model",
+      totalMs: 10,
+      stopReason: "answered",
+    });
+    second.final({
+      steps: 1,
+      content: "second answer",
+      answerKind: "model",
+      totalMs: 10,
+      stopReason: "answered",
+    });
+
+    const firstPath = first.flush();
+    const secondPath = second.flush();
+
+    assert.notEqual(firstPath, secondPath);
+    assert.match(readFileSync(firstPath, "utf8"), /first answer/);
+    assert.doesNotMatch(readFileSync(firstPath, "utf8"), /second answer/);
+    assert.match(readFileSync(secondPath, "utf8"), /second answer/);
+    assert.doesNotMatch(readFileSync(secondPath, "utf8"), /first answer/);
+    assert.match(
+      readFileSync(firstPath.replace(/\.md$/, ".jsonl"), "utf8"),
+      /"sessionId":"session-a"/
+    );
+    assert.match(
+      readFileSync(secondPath.replace(/\.md$/, ".jsonl"), "utf8"),
+      /"sessionId":"session-b"/
+    );
+    assert.equal(readdirSync(dir).filter((f) => f.endsWith(".md")).length, 2);
+    assert.equal(readdirSync(dir).filter((f) => f.endsWith(".jsonl")).length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an injected log sink receives logs without touching console", () => {
+  const dir = tempDir();
+  try {
+    const sinkCalls: unknown[][] = [];
+    const consoleCalls: unknown[][] = [];
+    const tracer = new Tracer("test", dir, {
+      log: (...args: unknown[]) => sinkCalls.push(args),
+    });
+
+    const original = console.log;
+    console.log = (...args: unknown[]) => consoleCalls.push(args);
+    try {
+      tracer.log("hello %s", "world");
+    } finally {
+      console.log = original;
+    }
+
+    assert.deepEqual(sinkCalls, [["hello %s", "world"]]);
+    assert.deepEqual(consoleCalls, []);
+    assert.match(readFileSync(tracer.flush(), "utf8"), /hello world/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("recheck fresh fields quote, notableChange and valueNotInSources reach the JSONL trace", () => {
+  const dir = tempDir();
+  try {
+    const tracer = new Tracer("Has pricing changed?", dir, SILENT);
+    tracer.recheck(
+      recheckReport({
+        claimsChecked: 1,
+        fresh: [
+          {
+            claimId: 1,
+            value: "$25",
+            url: "https://example.test/pricing",
+            quote: "Starter Suite | $25 user/month",
+            status: "not_found",
+            notableChange: {
+              description: "Starter Suite repriced",
+              url: "https://example.test/pricing",
+              quote: "Starter Suite | $25 user/month",
+              date: "2026-11-01",
+            },
+            valueNotInSources: true,
+          },
+        ],
+      })
+    );
+
+    const events = readFileSync(
+      tracer.flush().replace(/\.md$/, ".jsonl"),
+      "utf8"
+    );
+    assert.match(events, /"quote":"Starter Suite \| \$25 user\/month"/);
+    assert.match(events, /"notableChange":\{"description":"Starter Suite repriced"/);
+    assert.match(events, /"valueNotInSources":true/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

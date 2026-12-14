@@ -77,7 +77,8 @@ export type RunEvent =
         | "recheck"
         | "grounding"
         | "claims"
-        | "budget";
+        | "budget"
+        | "trace";
       text: string;
       level: "info" | "warn";
     }
@@ -665,7 +666,24 @@ export function createTurn(deps: TurnDeps): RunTurn {
       tracer.error({ message: message(err) });
       throw err;
     } finally {
-      console.log(`trace: ${tracer.flush()}`);
+      try {
+        console.log(`trace: ${tracer.flush()}`);
+      } catch (err) {
+        // A trace is evidence, not the answer: by here the delta may already
+        // be with the user, so a flush failure must never replace the result
+        // — or mask the error being rethrown above — with its own.
+        const text = `Trace flush failed: ${message(err)}`;
+        try {
+          tracer.log(text);
+        } catch {
+          // The sink is what failed; there is nowhere left to report it.
+        }
+        try {
+          status("trace", text, "warn");
+        } catch {
+          // A throwing caller must not mask the turn either.
+        }
+      }
     }
   }
 

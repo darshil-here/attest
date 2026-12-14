@@ -1,11 +1,12 @@
 // Per-run evidence: one .md for a human and one .jsonl for a script, recording
 // what was injected, what the model did, what it cost and where it failed.
 // This module records what it is given; callers own the printing.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { format } from "node:util";
 import type { LlmCall, StopReason, ToolCall } from "./llm.js";
+import type { RecheckReport } from "./recheck.js";
 import { clip, flatten, pad2 } from "./text.js";
 
 export type ClaimEvent = {
@@ -22,38 +23,10 @@ export type ClaimEvent = {
   error?: string;
 };
 
-/**
- * What the re-check section needs. Declared here rather than imported from
- * recheck.ts so the trace layer does not depend on a pipeline it happens to
- * render; recheck's report is checked against this shape at the call site.
- */
-export type RecheckTrace = {
-  intent: { date: string; phrase: string };
-  queries: string[];
-  claimsChecked: number;
-  failedSearches: number;
-  usedSearch: boolean;
-  writeBack: { inserted: number; superseded: number; verifications: number };
-  fresh: Array<{
-    claimId: number;
-    value: string;
-    url: string | null;
-    status: string;
-    mismatch?: boolean;
-    matchedAttribute?: string | null;
-  }>;
-  errors: { extraction?: string; writeBack?: string; answer?: string };
-  /** The sources the re-check actually searched, so the trace and the live
-   * judge can see what the re-check saw. */
-  sources?: Array<{
-    title: string;
-    url: string;
-    content: string;
-    publishedAt?: string | null;
-  }>;
-  answerKind?: "model" | "fallback";
-  guard?: { rewritten: string[] };
-};
+// The re-check payload is recheck.ts's own RecheckReport, imported type-only
+// above: recheck.ts does not import this module, so there is no cycle, and a
+// hand-copied shape here silently dropped FreshValue fields (quote,
+// notableChange, valueNotInSources) as they were added upstream.
 
 type RunStart = {
   model: string;
@@ -143,8 +116,14 @@ function tableCell(value: string): string {
   return flatten(value).replace(/\|/g, "\\|");
 }
 
+export type TracerOptions = {
+  /** Where log() also writes, besides the trace's raw-output section. Defaults to console.log. */
+  log?: (...args: unknown[]) => void;
+};
+
 export class Tracer {
   private readonly startedAt = new Date();
+  private readonly runSuffix = randomUUID().slice(0, 8);
   private readonly rawLines: string[] = [];
   private readonly llmCalls: LlmCall[] = [];
   private readonly toolCalls: ToolCall[] = [];
@@ -154,21 +133,26 @@ export class Tracer {
   private finalInfo: Final | undefined;
   private recallInfo: Recall | undefined;
   private claimInfo: ClaimEvent | undefined;
-  private recheckInfo: RecheckTrace | undefined;
+  private recheckInfo: RecheckReport | undefined;
   private criticInfo: CriticTrace | undefined;
   private scopeInfo: ScopeTrace | undefined;
   private calibrationInfo: CalibrationTrace | undefined;
   private flushedPath: string | undefined;
 
+  private readonly logSink: (...args: unknown[]) => void;
+
   constructor(
     private readonly question: string,
-    private readonly dir: string
-  ) {}
+    private readonly dir: string,
+    options: TracerOptions = {}
+  ) {
+    this.logSink = options.log ?? ((...args: unknown[]) => console.log(...args));
+  }
 
   /** The run's own output: printed and kept for the raw section of the trace. */
   log(...args: unknown[]): void {
     this.rawLines.push(format(...args));
-    console.log(...args);
+    this.logSink(...args);
   }
 
   runStart(meta: RunStart): void {
@@ -254,7 +238,7 @@ export class Tracer {
     });
   }
 
-  recheck(report: RecheckTrace): void {
+  recheck(report: RecheckReport): void {
     this.recheckInfo = report;
     this.events.push({
       type: "recheck",
@@ -275,9 +259,7 @@ export class Tracer {
   flush(): string {
     if (this.flushedPath) return this.flushedPath;
 
-    const base = `${datePart(this.startedAt)}-${timePart(
-      this.startedAt
-    )}-${slugify(this.question)}`;
+    const base = `${datePart(this.startedAt)}-${timePart(this.startedAt)}-${slugify(this.question)}-${this.runSuffix}`;
     mkdirSync(this.dir, { recursive: true });
 
     const mdPath = join(this.dir, `${base}.md`);
@@ -359,7 +341,7 @@ export class Tracer {
       `tool_calls: ${this.toolCalls.length}`,
       `claims: ${this.claimInfo?.extracted ?? 0}`,
       `recheck_claims: ${this.recheckInfo?.claimsChecked ?? 0}`,
-      `recheck_rewrites: ${this.recheckInfo?.guard?.rewritten.length ?? 0}`,
+      `recheck_rewrites: ${this.recheckInfo?.guard.rewritten.length ?? 0}`,
       `recheck_answer_kind: ${this.recheckInfo?.answerKind ?? "n/a"}`,
       `answer_kind: ${this.finalInfo?.answerKind ?? "n/a"}`,
       `critic_statements: ${this.criticInfo?.statements ?? 0}`,
@@ -524,7 +506,7 @@ export class Tracer {
           `${r.usedSearch} | ${r.writeBack.inserted} | ${r.writeBack.superseded} | ` +
           `${r.writeBack.verifications} |`,
         "",
-        `Answer kind: ${r.answerKind ?? "model"}`,
+        `Answer kind: ${r.answerKind}`,
         ""
       );
       if (r.errors.answer) {
@@ -543,7 +525,7 @@ export class Tracer {
       }
       lines.push("");
 
-      if (r.sources && r.sources.length > 0) {
+      if (r.sources.length > 0) {
         lines.push("### Re-check sources", "");
         lines.push("| title | URL |", "|-------|-----|");
         for (const source of r.sources) {
@@ -552,7 +534,7 @@ export class Tracer {
         lines.push("");
       }
 
-      if (r.guard && r.guard.rewritten.length > 0) {
+      if (r.guard.rewritten.length > 0) {
         lines.push("", "### Unverified claims", "");
         for (const sentence of r.guard.rewritten) {
           lines.push(`- rewrote: ${tableCell(sentence)}`);
