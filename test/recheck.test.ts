@@ -11,6 +11,7 @@ import {
   type Claim,
 } from "../src/db.js";
 import { recordClaims } from "../src/claims.js";
+import { attributeKey, claimKey, subjectKey } from "../src/concepts.js";
 import type { Llm, PromptMessage, TurnRequest, Usage } from "../src/llm.js";
 import {
   buildChangeQueries,
@@ -39,6 +40,9 @@ function c(
     sessionId: "s",
     subject,
     attribute,
+    subjectKey: subjectKey(subject),
+    attributeKey: attributeKey(attribute),
+    claimKey: claimKey(subject, attribute),
     value,
     url: "https://neon.com/pricing",
     quote: "10 GB",
@@ -71,6 +75,29 @@ test("buildQueries makes one query per distinct subject", () => {
   assert.equal(queries.length, 2);
   assert.match(queries[0], /Neon free tier/);
   assert.match(queries[0], /storage/);
+});
+
+test("buildQueries dedupes subjects by normalised key, not exact string (S12)", () => {
+  const queries = buildQueries([
+    c(1, "Postgres hosting", "agreed price", "$19/month", "2026-11-10"),
+    c(2, "POSTGRES HOSTING.", "storage", "10 GB", "2026-11-10"),
+    c(3, "Neon", "storage", "10 GB", "2026-11-10"),
+  ]);
+  // The two Postgres spellings are one subject key, so one query covers them;
+  // a genuinely different subject still gets its own.
+  assert.equal(queries.length, 2);
+  assert.match(queries[0], /Postgres hosting/);
+});
+
+test("buildChangeQueries dedupes subjects by normalised key (S12)", () => {
+  const queries = buildChangeQueries(
+    [
+      c(1, "Postgres hosting", "agreed price", "$19/month", "2026-11-10"),
+      c(2, "postgres HOSTING", "storage", "10 GB", "2026-11-10"),
+    ],
+    "2026-11-10"
+  );
+  assert.equal(queries.length, 1);
 });
 
 test("a claim with no subject or attribute is never a search query", () => {
