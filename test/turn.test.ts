@@ -149,6 +149,48 @@ test("a budget stop answers with the fallback text and records no assistant row"
   }
 });
 
+test("an answered turn with empty text falls back instead of showing nothing", async () => {
+  const h = harness({
+    llm: stubLlm(async () => ({ text: "", stopReason: "answered" })),
+  });
+  try {
+    const { events, onEvent } = collect();
+    const result = await quietly(() =>
+      h.runTurn({ sessionId: "s", message: "Say something.", onEvent, command: "test" })
+    );
+
+    assert.equal(result.stopReason, "budget");
+    assert.equal(result.answerKind, "fallback");
+    assert.equal(
+      result.answer,
+      "I stopped after 5 steps without an answer. " +
+        "Searches run: none. " +
+        "Narrow the question or ask for one part at a time."
+    );
+
+    const delta = events.find((e) => e.type === "delta");
+    const done = events.find((e) => e.type === "done");
+    assert.ok(delta?.type === "delta" && delta.text === result.answer, "no delta event");
+    assert.ok(
+      done?.type === "done" && done.stopReason === "budget" && done.answerKind === "fallback",
+      "no done event with budget/fallback"
+    );
+    assert.ok(
+      events.indexOf(delta) < events.indexOf(done),
+      "delta must arrive before done"
+    );
+
+    const rows = recentTurns(h.db, "s", 10);
+    assert.deepEqual(
+      rows.map((r) => r.role),
+      ["user"],
+      "a fallback answer is shown but must not become conversation"
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("a re-check naming a date with no recorded facts skips to the ordinary path", async () => {
   let turnCalls = 0;
   const h = harness({
