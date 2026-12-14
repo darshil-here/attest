@@ -13,6 +13,7 @@
 // negatives on live prices (a Yahoo quote publishing 59,979.21 was read as not
 // stating "$59,979").
 import { flatten } from "./text.js";
+import { mapSegments, splitSegments, type Segment } from "./segments.js";
 
 /** A number as written: its base value and the step its writer rounded to. */
 type Measure = { value: number; step: number };
@@ -178,14 +179,32 @@ export function applyEvidence(
   answer: string,
   statements: VerifiedStatement[]
 ): ApplyResult {
-  const lines = answer.split("\n");
+  const options = { clauses: true, newlineBoundary: true } as const;
+  const { segments } = splitSegments(answer, options);
+
+  // Reconstruct each line's exact text from its segments (their separators
+  // are the in-line sentence/clause cuts, excluded only at the line start).
+  const lines = new Map<number, { segments: Segment[]; indices: number[]; text: string }>();
+  segments.forEach((segment, index) => {
+    let line = lines.get(segment.lineIndex);
+    if (!line) {
+      line = { segments: [], indices: [], text: "" };
+      lines.set(segment.lineIndex, line);
+    }
+    line.text += (line.segments.length === 0 ? "" : segment.separator) + segment.text;
+    line.segments.push(segment);
+    line.indices.push(index);
+  });
+
   // A table's first row is its header; its labels are not claims to verify.
   const headers = new Set<number>();
-  for (let i = 0; i + 1 < lines.length; i++) {
-    if (isTableRow(lines[i]) && isSeparator(lines[i + 1])) headers.add(i);
+  for (const [index, line] of lines) {
+    const next = lines.get(index + 1);
+    if (isTableRow(line.text) && next && isSeparator(next.text)) headers.add(index);
   }
 
   const dropped: string[] = [];
+  const decisions = new Map<number, string | null>();
 
   const gradeCell = (cell: string): string => {
     if (cell.trim() === "") return cell;
@@ -202,42 +221,56 @@ export function applyEvidence(
     return cell;
   };
 
-  const kept = lines.map((line, index) => {
-    if (line.trim() === "") return line;
+  for (const [lineIndex, line] of [...lines.entries()].sort((a, b) => a[0] - b[0])) {
+    if (line.text.trim() === "") continue;
 
-    if (isTableRow(line)) {
-      if (isSeparator(line) || headers.has(index)) return line;
+    if (isTableRow(line.text)) {
+      if (isSeparator(line.text) || headers.has(lineIndex)) continue;
       // The first visible column is the row's name (a platform, plan or
       // feature). Never replace it with "Not stated": an unsupported value in
-      // another column must not erase which row it belonged to.
-      return line
+      // another column must not erase which row it belonged to. The graded
+      // line replaces the row's first segment; any further segments on the
+      // same row are dropped so the row is emitted exactly once.
+      const graded = line.text
         .split("|")
         .map((cell, column) => (column === 1 ? cell : gradeCell(cell)))
         .join("|");
+      if (graded !== line.text) {
+        decisions.set(line.indices[0], graded);
+        for (const index of line.indices.slice(1)) decisions.set(index, null);
+      }
+      continue;
     }
 
-    const sentences = line.split(/(?<=[.!?;])\s+/);
-    const survivors = sentences.filter((sentence) => {
-      const matched = statements.filter((item) => matches(item.text, sentence));
+    for (const index of line.indices) {
+      const segment = segments[index];
+      if (segment.text.trim() === "") continue;
+      // The old per-line split kept a clause's ";" on the dropped piece.
+      const droppedText = (
+        segment.boundaryAfter === "clause"
+          ? `${segment.text};`
+          : segment.text
+      ).trim();
+      const matched = statements.filter((item) => matches(item.text, segment.text));
       if (matched.length > 0) {
-        if (matched.every((item) => item.supported)) return true;
-        dropped.push(sentence.trim());
-        return false;
+        if (matched.every((item) => item.supported)) continue;
+        dropped.push(droppedText);
+        decisions.set(index, null);
+        continue;
       }
-      if (hasNumber(sentence)) {
-        dropped.push(sentence.trim());
-        return false;
+      if (hasNumber(segment.text)) {
+        dropped.push(droppedText);
+        decisions.set(index, null);
       }
-      return true;
-    });
+    }
+  }
 
-    return survivors.join(" ");
-  });
+  if (dropped.length === 0) return { answer, dropped: [] };
 
-  return {
-    answer: kept.join("\n").replace(/\n{3,}/g, "\n\n").trim(),
-    dropped,
-  };
+  const { answer: mapped } = mapSegments(answer, options, (_segment, index) =>
+    decisions.get(index)
+  );
+  return { answer: mapped, dropped };
 }
 
 /**

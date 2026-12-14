@@ -4,6 +4,7 @@
 // model produced when sources said nothing about longevity; a prompt line did
 // not stop it, so the rule is enforced after the answer instead.
 import type { SearchResult } from "./search.js";
+import { mapSegments } from "./segments.js";
 
 export type CalibrationResult = { answer: string; rewritten: string[] };
 
@@ -16,8 +17,10 @@ const LONGEVITY = /\b(?:expire|expires|expiration|time limit|time-limited|trial|
 // A newline is a claim boundary even when the previous sentence ends in a
 // markdown link, and splitting there keeps one vendor's sentence from borrowing
 // another vendor's subject. Closing emphasis after the period ("expire.** But")
-// must not hide the sentence break.
-const SENTENCE = /(?<=[.!?]\*{0,2})\s+|\n+/;
+// must not hide the sentence break. Both rules are segment boundaries in
+// segments.ts (`newlineBoundary` + `emphasis`); the separators between
+// segments are preserved, so a rewrite in one paragraph leaves the rest of
+// the answer byte-identical instead of collapsing it with " ".
 
 const NOT_SUBJECTS = new Set([
   "The", "Neither", "Both", "This", "That", "It", "Its", "So", "But",
@@ -61,14 +64,12 @@ export function guardCalibration(
   answer: string,
   sources: SearchResult[]
 ): CalibrationResult {
-  const parts = answer.split(SENTENCE);
   // An expiry question is exactly when F-004 bites: the model asserts "never
   // expires" without a source. The guard still applies; the source check below
   // keeps a hedged or source-backed answer intact.
 
   const products = productsIn(question, sources);
   const rewritten: string[] = [];
-  const kept: string[] = [];
 
   const supportedBy = (name: string | null): boolean =>
     sources.some((source) => {
@@ -79,35 +80,35 @@ export function guardCalibration(
       );
     });
 
-  for (const part of parts) {
-    const subject = subjectOf(part);
-    // "Both", "neither" and "they" cover every product the question names, so
-    // each one needs a source that states the absolute fact. Otherwise the
-    // claim is about the subject alone. One vendor's "permanent" must not
-    // license the same claim about another vendor.
-    const universal = UNIVERSAL.test(part.slice(0, 80));
-    const supported =
-      universal && products.length > 1
-        ? products.every((name) => supportedBy(name))
-        : supportedBy(subject === "this plan" ? null : subject);
+  const { answer: mapped, changed } = mapSegments(
+    answer,
+    { newlineBoundary: true, emphasis: true },
+    (segment) => {
+      const part = segment.text;
+      const subject = subjectOf(part);
+      // "Both", "neither" and "they" cover every product the question names, so
+      // each one needs a source that states the absolute fact. Otherwise the
+      // claim is about the subject alone. One vendor's "permanent" must not
+      // license the same claim about another vendor.
+      const universal = UNIVERSAL.test(part.slice(0, 80));
+      const supported =
+        universal && products.length > 1
+          ? products.every((name) => supportedBy(name))
+          : supportedBy(subject === "this plan" ? null : subject);
 
-    const absolute = ABSOLUTE.test(part) || (universal && LONGEVITY.test(part));
-    if (!absolute || supported) {
-      kept.push(part);
-      continue;
+      const absolute =
+        ABSOLUTE.test(part) || (universal && LONGEVITY.test(part));
+      if (!absolute || supported) return undefined;
+
+      const who = universal ? "these free tiers" : subject;
+      const verb = universal ? "are" : "is";
+      rewritten.push(part);
+      return `The retrieved sources do not state whether ${who} ${verb} time-limited; check the current plan page before relying on it.`;
     }
+  );
 
-    const who = universal ? "these free tiers" : subject;
-    const verb = universal ? "are" : "is";
-    kept.push(
-      `The retrieved sources do not state whether ${who} ${verb} time-limited; check the current plan page before relying on it.`
-    );
-    rewritten.push(part);
-  }
-
-  if (kept.length === 0) return { answer, rewritten: [] };
   // Nothing to rewrite means nothing to reflow: return the answer exactly as
   // written so bullets, tables and paragraph breaks survive the no-op.
-  if (rewritten.length === 0) return { answer, rewritten: [] };
-  return { answer: kept.join(" ").trim(), rewritten };
+  if (!changed) return { answer, rewritten: [] };
+  return { answer: mapped, rewritten };
 }
