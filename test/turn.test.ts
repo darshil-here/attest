@@ -311,6 +311,251 @@ test("a canonical citation variant attaches the fetched page to its tracked date
   }
 });
 
+test("S7b: a fact only in fetched page text reaches the ledger under the tracked URL", async () => {
+  const tracked = {
+    title: "Supabase Pricing",
+    url: "https://supabase.com/pricing?ref=scrimba.com",
+    content: "Pricing plans for projects.",
+    publishedAt: null,
+  };
+  const pageText =
+    "The Pro plan includes 20 GB of storage on every project.";
+  let ledgerInput = "";
+  const llm: Llm = {
+    structured: async <T>(request: StructuredRequest) => {
+      if (request.name === "grounding_critic") {
+        return {
+          data: {
+            revisedAnswer:
+              "The Pro plan includes 20 GB of storage on every project [https://supabase.com/pricing]",
+            statements: [
+              {
+                text: "The Pro plan includes 20 GB of storage on every project.",
+                url: "https://supabase.com/pricing",
+                quote: "The Pro plan includes 20 GB of storage on every project.",
+              },
+            ],
+          } as T,
+          usage: NO_USAGE,
+        };
+      }
+      if (request.name === "claim_ledger") {
+        ledgerInput = request.input;
+        return {
+          data: {
+            claims: [
+              {
+                subject: "Supabase Pro plan",
+                attribute: "storage quota",
+                value: "20 GB",
+                url: "https://supabase.com/pricing",
+                quote:
+                  "The Pro plan includes 20 GB of storage on every project.",
+              },
+            ],
+          } as T,
+          usage: NO_USAGE,
+        };
+      }
+      return { data: { claims: [] } as T, usage: NO_USAGE };
+    },
+    turn: async (request) => {
+      request.onEvent?.({
+        type: "tool",
+        call: {
+          step: 0,
+          name: "web_search",
+          args: { query: "supabase pricing storage" },
+          ms: 0,
+          results: [tracked],
+        },
+      });
+      return {
+        text: "The Pro plan includes 20 GB of storage on every project [https://supabase.com/pricing]",
+        stopReason: "answered",
+      };
+    },
+  };
+  const h = harness({
+    llm,
+    fetchPages: async () => [{ url: "https://supabase.com/pricing", text: pageText }],
+  });
+  try {
+    await quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "How much storage does the Pro plan include?",
+        command: "test",
+      })
+    );
+
+    // The fact exists only in the fetched page: the extractor must have
+    // been shown that text in its SOURCES block (not just the snippet —
+    // the answer also states it), and the recorded claim carries the
+    // resolved tracked URL (D3 verbatim verification passes).
+    const ledgerSources = ledgerInput.slice(ledgerInput.indexOf("SOURCES:"));
+    assert.match(ledgerSources, /20 GB of storage on every project/);
+    const open = openClaims(h.db, "s");
+    assert.equal(open.length, 1);
+    assert.equal(open[0].value, "20 GB");
+    assert.equal(open[0].url, tracked.url);
+    assert.equal(
+      open[0].quote,
+      "The Pro plan includes 20 GB of storage on every project."
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("S7b: calibration does not rewrite a longevity claim only the fetched page supports", async () => {
+  const tracked = {
+    title: "Neon Pricing",
+    url: "https://neon.com/pricing",
+    content: "Neon offers 10 GB of storage.",
+    publishedAt: null,
+  };
+  const pageText = "Neon's free plan is permanent with no time limit.";
+  const llm: Llm = {
+    structured: async <T>(request: StructuredRequest) => {
+      if (request.name === "grounding_critic") {
+        return {
+          data: {
+            revisedAnswer:
+              "Neon's free plan is permanent with no time limit. Neon offers 10 GB of storage.",
+            statements: [
+              {
+                text: "Neon's free plan is permanent with no time limit.",
+                url: tracked.url,
+                quote: "Neon's free plan is permanent with no time limit.",
+              },
+              {
+                text: "Neon offers 10 GB of storage.",
+                url: tracked.url,
+                quote: "Neon offers 10 GB of storage.",
+              },
+            ],
+          } as T,
+          usage: NO_USAGE,
+        };
+      }
+      return { data: { claims: [] } as T, usage: NO_USAGE };
+    },
+    turn: async (request) => {
+      request.onEvent?.({
+        type: "tool",
+        call: {
+          step: 0,
+          name: "web_search",
+          args: { query: "neon free tier expiry" },
+          ms: 0,
+          results: [tracked],
+        },
+      });
+      return {
+        text: "Neon's free plan is permanent with no time limit. Neon offers 10 GB of storage.",
+        stopReason: "answered",
+      };
+    },
+  };
+  const h = harness({
+    llm,
+    fetchPages: async () => [{ url: tracked.url, text: pageText }],
+  });
+  try {
+    const result = await quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "Does Neon's free tier expire?",
+        command: "test",
+      })
+    );
+
+    assert.match(result.answer, /permanent with no time limit/);
+    assert.doesNotMatch(result.answer, /sources do not state/i);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("S7b fast path: ledger verifies against snippets only and drops unverifiable claims (D3)", async () => {
+  let fetched = false;
+  const source = {
+    title: "Neon Pricing",
+    url: "https://neon.com/pricing",
+    content: "Neon offers 10 GB of storage.",
+    publishedAt: null,
+  };
+  const llm: Llm = {
+    structured: async <T>(request: StructuredRequest) => {
+      if (request.name === "claim_ledger") {
+        return {
+          data: {
+            claims: [
+              {
+                subject: "Neon",
+                attribute: "storage quota",
+                value: "10 GB",
+                url: source.url,
+                quote: "Neon offers 10 GB of storage.",
+              },
+              {
+                subject: "Neon",
+                attribute: "compute quota",
+                value: "20 GB",
+                url: source.url,
+                // Not in the snippet, and the fast path fetched no page to
+                // verify it against: dropped per D3.
+                quote: "Neon offers 20 GB of storage.",
+              },
+            ],
+          } as T,
+          usage: NO_USAGE,
+        };
+      }
+      return { data: { claims: [] } as T, usage: NO_USAGE };
+    },
+    turn: async (request) => {
+      request.onEvent?.({
+        type: "tool",
+        call: {
+          step: 0,
+          name: "web_search",
+          args: { query: "neon storage" },
+          ms: 0,
+          results: [source],
+        },
+      });
+      // No number, citation or table: the fast path, no grounding fetch.
+      return { text: "Neon storage is generous.", stopReason: "answered" };
+    },
+  };
+  const h = harness({
+    llm,
+    fetchPages: async () => {
+      fetched = true;
+      return [];
+    },
+  });
+  try {
+    await quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "Tell me about Neon storage.",
+        command: "test",
+      })
+    );
+
+    assert.equal(fetched, false, "the fast path must not fetch pages");
+    const open = openClaims(h.db, "s");
+    assert.equal(open.length, 1);
+    assert.equal(open[0].attribute, "storage quota");
+    assert.equal(open[0].value, "10 GB");
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("canonical variants of one search result are deduped once, at the Turn seam", async () => {
   let ledgerSources = "";
   const llm: Llm = {
@@ -805,6 +1050,12 @@ test("concurrent same-session turns serialize: the second observes the first's r
   let modelCalls = 0;
   let claimCalls = 0;
   const texts = ["First answer.", "Second answer.", "Third answer."];
+  // Both values the ledger stub reports are stated here, so each claim's
+  // verbatim quote verifies under D3 (S7b).
+  const serialSource = {
+    ...SOURCE,
+    content: "Neon offers 10 GB of storage. Neon now offers 20 GB of storage.",
+  };
   const llm = stubLlm(
     async (request) => {
       const n = ++modelCalls;
@@ -818,7 +1069,7 @@ test("concurrent same-session turns serialize: the second observes the first's r
       }
       request.onEvent?.({
         type: "tool",
-        call: { step: 0, name: "web_search", args: { query: "neon" }, ms: 0, results: [SOURCE] },
+        call: { step: 0, name: "web_search", args: { query: "neon" }, ms: 0, results: [serialSource] },
       });
       log.push(`model end ${n}`);
       return { text: texts[n - 1], stopReason: "answered" as const };
@@ -835,7 +1086,10 @@ test("concurrent same-session turns serialize: the second observes the first's r
             attribute: "storage quota",
             value: n === 1 ? "10 GB" : "20 GB",
             url: SOURCE.url,
-            quote: null,
+            quote:
+              n === 1
+                ? "Neon offers 10 GB of storage."
+                : "Neon now offers 20 GB of storage.",
           },
         ],
       };

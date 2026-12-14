@@ -47,14 +47,24 @@ function subjectOf(sentence: string): string {
   return candidate ?? "this plan";
 }
 
+/** A retrieved source as calibration sees it: snippet, plus fetched page
+ * text when the Turn fetched one (S7b). `supportedBy` must grade against
+ * the same evidence the critic graded against, or a longevity claim a
+ * fetched page actually supports gets rewritten anyway. */
+type CalibrationSource = SearchResult & { pageText?: string | null };
+
+function sourceText(source: CalibrationSource): string {
+  return [source.title, source.content, source.pageText ?? ""].join("\n");
+}
+
 /** Products the question names that any retrieved source actually mentions. */
-function productsIn(question: string, sources: SearchResult[]): string[] {
+function productsIn(question: string, sources: CalibrationSource[]): string[] {
   const names = (question.match(/\b[A-Z][A-Za-z0-9]+\b/g) ?? []).filter(
     (word) => !NOT_SUBJECTS.has(word)
   );
   return [...new Set(names)].filter((name) =>
     sources.some((source) =>
-      `${source.title}\n${source.content}`.toLowerCase().includes(name.toLowerCase())
+      sourceText(source).toLowerCase().includes(name.toLowerCase())
     )
   );
 }
@@ -62,7 +72,7 @@ function productsIn(question: string, sources: SearchResult[]): string[] {
 export function guardCalibration(
   question: string,
   answer: string,
-  sources: SearchResult[]
+  sources: CalibrationSource[]
 ): CalibrationResult {
   // An expiry question is exactly when F-004 bites: the model asserts "never
   // expires" without a source. The guard still applies; the source check below
@@ -73,7 +83,7 @@ export function guardCalibration(
 
   const supportedBy = (name: string | null): boolean =>
     sources.some((source) => {
-      const text = `${source.title}\n${source.content}`;
+      const text = sourceText(source);
       return (
         (name === null || text.toLowerCase().includes(name.toLowerCase())) &&
         ABSOLUTE.test(text)

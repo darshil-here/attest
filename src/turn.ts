@@ -7,7 +7,7 @@
 // clients. Composition (real adapters, config, the DB, the CLI) is agent.ts.
 import type Database from "better-sqlite3";
 import { appendTurn, claimsForDate, type SessionContext } from "./db.js";
-import { extractClaims, recordClaims } from "./claims.js";
+import { extractClaims, recordClaims, type ClaimSource } from "./claims.js";
 import { detectRecheck } from "./detect.js";
 import { recheck, type AnswerKind } from "./recheck.js";
 import { describeNow } from "./dates.js";
@@ -184,7 +184,11 @@ export function createTurn(deps: TurnDeps): RunTurn {
     ctx: SessionContext,
     tracer: Tracer,
     answer: string,
-    sources: SearchResult[],
+    // The evidence collection the Turn actually graded against (S7b): the
+    // enriched sources on the grounding path, the ranked snippets on the
+    // fast path. Extraction sees — and `sanitise` verifies against — the
+    // same text the critic saw, instead of the raw snippets.
+    sources: ClaimSource[],
     now: Date,
     question: string,
     signal?: AbortSignal
@@ -518,6 +522,13 @@ export function createTurn(deps: TurnDeps): RunTurn {
       // Freshness is a retrieval decision: the model can only prefer a current
       // source if it sees it first, so rank before any of the answer post-steps.
       const rankedSources = rankByFreshness(sources);
+      // The one evidence collection for the rest of the turn (S7b/F1): the
+      // ranked snippets on the fast path, replaced by the enriched
+      // (snippet + fetched page) sources inside the grounding block below.
+      // Grounding, calibration and ledger extraction all grade against this
+      // same collection, instead of the critic seeing fetched pages while
+      // calibration/ledger saw only snippets and threw the pages away.
+      let evidenceSources: ClaimSource[] = rankedSources;
       let answer = result.text;
       // Decide once, from the model's answer. The date note added below contains
       // calendar numbers, and re-checking `needsGrounding` after appending it made
@@ -590,6 +601,7 @@ export function createTurn(deps: TurnDeps): RunTurn {
               extractSourceDate(text) ?? source.publishedAt ?? null,
           };
         });
+        evidenceSources = enriched;
 
         const grounded = await ground(llm, answer, enriched, userText, hooks.signal);
         checkpoint();
@@ -623,7 +635,7 @@ export function createTurn(deps: TurnDeps): RunTurn {
         answer = grounded.answer;
       }
 
-      const calibrated = guardCalibration(userText, answer, rankedSources);
+      const calibrated = guardCalibration(userText, answer, evidenceSources);
       tracer.calibration(calibrated);
       answer = calibrated.answer;
 
@@ -666,7 +678,7 @@ export function createTurn(deps: TurnDeps): RunTurn {
         // done. Show it now; `done` still waits for the ledger, so the next turn
         // sees the same facts.
         hooks.emit?.({ type: "delta", text: finalAnswer });
-        if (sources.length > 0) status("claims", "Extracting claims to remember");
+        if (evidenceSources.length > 0) status("claims", "Extracting claims to remember");
         // S5/D2: Stop may have landed with (or just after) the delta. The
         // ledger call carries the signal and rethrows on abort, and the
         // checkpoint here also catches a signal that fired while the delta
@@ -676,7 +688,7 @@ export function createTurn(deps: TurnDeps): RunTurn {
           ctx,
           tracer,
           finalAnswer,
-          sources,
+          evidenceSources,
           now,
           userText,
           hooks.signal

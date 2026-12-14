@@ -523,7 +523,7 @@ export const CASES: EvalCase[] = [
   },
   {
     id: "grounding-001",
-    name: "F-002 extracted claims are clipped and URL-checked",
+    name: "F-002/F7 extracted claims are verbatim-checked; unverifiable ones dropped (D3)",
     category: "information-extraction",
     source: "F-002",
     question: "Compare the free tiers of Neon and Supabase",
@@ -562,8 +562,10 @@ export const CASES: EvalCase[] = [
           },
         ],
       },
-      // The ledger extractor returns an over-long claim and one inventing a
-      // URL. Through the Turn, the recorded DB rows are what must be clean.
+      // The ledger extractor returns an over-long claim whose quote is not
+      // verbatim anywhere, and one inventing a URL. Through the Turn, the
+      // recorded DB rows are what must be clean: under D3 (S7b) both are
+      // dropped, not recorded with a nulled URL or an invented quote.
       claim_ledger: {
         claims: [
           {
@@ -597,11 +599,13 @@ export const CASES: EvalCase[] = [
         value: string;
         quote: string | null;
       }>;
-      if (recorded.length !== 2) return `recorded claims ${recorded.length}`;
+      if (recorded.length !== 0) return `recorded claims ${recorded.length}`;
       if (recorded.some((c) => c.url === "https://invented.example")) {
         return "invented URL reached the ledger";
       }
-      if (!recorded.some((c) => c.url === null)) return "invented URL was not nulled";
+      if (recorded.some((c) => c.url === null)) {
+        return "unverifiable claim was recorded with a nulled URL instead of dropped (D3)";
+      }
       if (recorded.some((c) => c.value.length > 300 || (c.quote?.length ?? 0) > 400)) {
         return "unclipped claim reached the ledger";
       }
@@ -662,9 +666,12 @@ export const CASES: EvalCase[] = [
       if (answer.includes("not-retrieved.example")) return "unsupported URL reached the answer";
       if (!answer.includes("https://neon.com/pricing")) return "retrieved source not cited";
       const recorded = o.recorded as Array<{ url: string | null }>;
-      return recorded.length > 0 && recorded.every((c) => c.url === null)
+      // D3 (S7b): the extractor's only claim cites a page that was never
+      // retrieved, so there is no evidence text to verify its quote
+      // against — it is dropped, not recorded with a nulled URL.
+      return recorded.length === 0
         ? null
-        : "a URL survived in the ledger without a retrieved source";
+        : "a claim without a retrieved source was recorded in the ledger";
     },
     rubric: {
       must: ["a URL beside every factual claim about the product or its limits"],
