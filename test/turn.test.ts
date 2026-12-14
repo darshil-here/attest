@@ -3,73 +3,13 @@
 // network, no API keys. Run with: npm test
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { appendTurn, openDb, recentTurns } from "../src/db.js";
-import type { Llm, StructuredRequest, TurnRequest, Usage } from "../src/llm.js";
+import { appendTurn, recentTurns } from "../src/db.js";
+import type { Llm, StructuredRequest, TurnRequest } from "../src/llm.js";
 import { Tracer } from "../src/trace.js";
-import { createTurn, type RunEvent, type TurnDeps } from "../src/turn.js";
-
-const NO_USAGE: Usage = { prompt: 0, completion: 0, total: 0 };
-const PINNED_NOW = new Date("2026-11-17T12:00:00.000Z");
-
-/** A model stub: structured calls find no claims; turn does what the test says. */
-function stubLlm(
-  turn: (request: TurnRequest) => Promise<{ text: string; stopReason: "answered" | "budget" }>
-): Llm {
-  return {
-    structured: async <T>() => ({ data: { claims: [] } as T, usage: NO_USAGE }),
-    turn,
-  };
-}
-
-/** Run a turn without the Tracer narrating every step to the test output. */
-async function quietly<T>(run: () => Promise<T>): Promise<T> {
-  const original = console.log;
-  console.log = () => {};
-  try {
-    return await run();
-  } finally {
-    console.log = original;
-  }
-}
-
-function harness(overrides: Partial<TurnDeps> = {}) {
-  const db = openDb(":memory:");
-  const tracesDir = mkdtempSync(join(tmpdir(), "turn-test-"));
-  const deps: TurnDeps = {
-    llm: stubLlm(async () => ({ text: "The answer is ready.", stopReason: "answered" })),
-    search: async () => [],
-    fetchPages: async () => [],
-    db,
-    timeZone: "UTC",
-    settings: {
-      model: "test-model",
-      tracesDir,
-      maxSteps: 5,
-      maxRecheckSearches: 12,
-      maxPageFetches: 6,
-    },
-    now: () => new Date(PINNED_NOW),
-    ...overrides,
-  };
-  return {
-    db,
-    tracesDir,
-    deps,
-    runTurn: createTurn(deps),
-    cleanup() {
-      db.close();
-      rmSync(tracesDir, { recursive: true, force: true });
-    },
-  };
-}
-
-function collect() {
-  const events: RunEvent[] = [];
-  return { events, onEvent: (event: RunEvent) => events.push(event) };
-}
+import { createTurn } from "../src/turn.js";
+import { NO_USAGE, collect, harness, quietly, stubLlm } from "./harness.js";
 
 test("a normal answered turn emits delta before done and records both rows", async () => {
   const h = harness();
