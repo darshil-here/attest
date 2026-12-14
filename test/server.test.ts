@@ -171,7 +171,7 @@ test("rejects a foreign Host header", async () => {
   assert.equal(status, 403);
 });
 
-test("runs for the same session are serialized", async () => {
+test("the server does not serialize same-session requests; runTurn owns the queue (S10)", async () => {
   const log: string[] = [];
   let release!: () => void;
   const gate = new Promise<void>((resolve) => (release = resolve));
@@ -188,14 +188,17 @@ test("runs for the same session are serialized", async () => {
   await new Promise((r) => setTimeout(r, 50));
   const second = post({ sessionId: "ser", message: "two" });
   await new Promise((r) => setTimeout(r, 50));
-  assert.deepEqual(log, ["start one"]);
+  // Both requests reached the stub runTurn: the server held neither back.
+  // (Same-session serialization now lives in the Turn — see turn.test.ts.)
+  assert.deepEqual(log, ["start one", "start two", "end two"]);
 
   release();
   const out = await frames(await second);
   await (await first).text();
-  assert.deepEqual(log, ["start one", "end one", "start two", "end two"]);
-  assert.equal(out[0].event, "status");
-  assert.equal(out[0].data.stage, "queue");
+  assert.deepEqual(log, ["start one", "start two", "end two", "end one"]);
+  // The server invents no `queue` status of its own; any such event now
+  // comes from runTurn, and this stub emits none.
+  assert.ok(!out.some((f) => f.event === "status"));
 });
 
 test("a client disconnect aborts the run", async () => {
