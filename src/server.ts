@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type Database from "better-sqlite3";
 import type { RunEvent, RunTurn } from "./turn.js";
-import { recentTurns } from "./db.js";
+import { listSessions, recentTurns } from "./db.js";
 
 export type AppDeps = {
   db: Database.Database;
@@ -114,41 +114,6 @@ const squash = (text: string, max: number): string => {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 };
-
-type SessionRow = {
-  id: string;
-  first_user: string | null;
-  latest: string;
-  updated_at: string;
-  turns: number;
-};
-
-function listSessions(db: Database.Database) {
-  const rows = db
-    .prepare(
-      `SELECT t.session_id AS id,
-              (SELECT content FROM turns
-                WHERE session_id = t.session_id AND role = 'user'
-                ORDER BY id ASC LIMIT 1) AS first_user,
-              (SELECT content FROM turns
-                WHERE session_id = t.session_id
-                ORDER BY id DESC LIMIT 1) AS latest,
-              MAX(t.created_at) AS updated_at,
-              COUNT(*) AS turns
-         FROM turns t
-        GROUP BY t.session_id
-        ORDER BY MAX(t.id) DESC`
-    )
-    .all() as SessionRow[];
-
-  return rows.map((row) => ({
-    id: row.id,
-    title: squash(row.first_user ?? "", 80),
-    preview: squash(row.latest ?? "", 120),
-    updatedAt: row.updated_at,
-    turns: row.turns,
-  }));
-}
 
 export function createApp(deps: AppDeps): Server {
   // Same-session requests run one after another; different sessions overlap.
@@ -253,7 +218,13 @@ export function createApp(deps: AppDeps): Server {
         return json(res, 200, {
           timeZone: deps.timeZone,
           defaultSessionId: deps.defaultSessionId,
-          sessions: listSessions(deps.db),
+          sessions: listSessions(deps.db).map((session) => ({
+            id: session.id,
+            title: squash(session.firstUser ?? "", 80),
+            preview: squash(session.latest ?? "", 120),
+            updatedAt: session.updatedAt,
+            turns: session.turns,
+          })),
         });
       }
       const messages = path.match(/^\/api\/sessions\/([^/]+)\/messages$/);

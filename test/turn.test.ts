@@ -7,7 +7,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendTurn, openDb, recentTurns } from "../src/db.js";
-import type { Llm, TurnRequest, Usage } from "../src/llm.js";
+import type { Llm, StructuredRequest, TurnRequest, Usage } from "../src/llm.js";
 import { Tracer } from "../src/trace.js";
 import { createTurn, type RunEvent, type TurnDeps } from "../src/turn.js";
 
@@ -284,6 +284,174 @@ test("the flushed trace final content equals the returned answer", async () => {
     const final = lines.find((line) => line.type === "final");
     assert.ok(final, "no final event in the trace");
     assert.equal(final.content, result.answer);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a canonical citation variant attaches the fetched page to its tracked dated source", async () => {
+  // Search returned a tracked variant; the answer cites the clean canonical
+  // URL and the page fetch returns that clean URL. The fetched text (which
+  // carries the visible date and the only copy of the quote) must still
+  // attach to the tracked source.
+  const tracked = {
+    title: "Supabase Pricing",
+    url: "https://supabase.com/pricing?ref=scrimba.com",
+    content: "Pricing plans for projects.",
+    publishedAt: null,
+  };
+  const pageText =
+    "Published 3 November 2026. The Pro plan includes daily backups on every project.";
+  let criticSources = "";
+  const llm: Llm = {
+    structured: async <T>(request: StructuredRequest) => {
+      if (request.name === "grounding_critic") {
+        criticSources = request.input.slice(request.input.indexOf("SOURCES:"));
+        return {
+          data: {
+            revisedAnswer:
+              "The Pro plan includes daily backups on every project [https://supabase.com/pricing]",
+            statements: [
+              {
+                text: "The Pro plan includes daily backups on every project.",
+                url: "https://supabase.com/pricing",
+                quote: "The Pro plan includes daily backups on every project.",
+              },
+            ],
+          } as T,
+          usage: NO_USAGE,
+        };
+      }
+      return { data: { claims: [] } as T, usage: NO_USAGE };
+    },
+    turn: async (request) => {
+      request.onEvent?.({
+        type: "tool",
+        call: {
+          step: 0,
+          name: "web_search",
+          args: { query: "supabase pricing backups" },
+          ms: 0,
+          results: [tracked],
+        },
+      });
+      return {
+        text: "The Pro plan includes daily backups on every project [https://supabase.com/pricing]",
+        stopReason: "answered",
+      };
+    },
+  };
+  const h = harness({
+    llm,
+    fetchPages: async () => [{ url: "https://supabase.com/pricing", text: pageText }],
+  });
+  try {
+    const result = await quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "Does the Pro plan include daily backups?",
+        command: "test",
+      })
+    );
+
+    // The quote only exists in the fetched page text, so the claim survives
+    // grounding only if that text was attached to the tracked source.
+    assert.match(result.answer, /daily backups on every project/);
+    assert.match(result.answer, /supabase\.com\/pricing\?ref=scrimba\.com/);
+    assert.doesNotMatch(result.answer, /I could not verify/);
+    assert.doesNotMatch(
+      result.answer,
+      /No publication date was visible on the cited page/
+    );
+    // The critic graded against the fetched page, date and all.
+    assert.match(criticSources, /Published 3 November 2026/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("canonical variants of one search result are deduped once, at the Turn seam", async () => {
+  let ledgerSources = "";
+  const llm: Llm = {
+    structured: async <T>(request: StructuredRequest) => {
+      if (request.name === "claim_ledger") ledgerSources = request.input;
+      return { data: { claims: [] } as T, usage: NO_USAGE };
+    },
+    turn: async (request) => {
+      request.onEvent?.({
+        type: "tool",
+        call: {
+          step: 0,
+          name: "web_search",
+          args: { query: "supabase pricing" },
+          ms: 0,
+          results: [
+            {
+              title: "Supabase Pricing",
+              url: "https://supabase.com/pricing?ref=scrimba.com",
+              content: "unique tracked snippet marker",
+              publishedAt: null,
+            },
+            {
+              title: "Supabase Pricing",
+              url: "https://supabase.com/pricing",
+              content: "unique clean snippet marker",
+              publishedAt: null,
+            },
+          ],
+        },
+      });
+      return { text: "The pricing page is clear and helpful.", stopReason: "answered" };
+    },
+  };
+  const h = harness({ llm });
+  try {
+    await quietly(() =>
+      h.runTurn({ sessionId: "s", message: "What does the pricing page show?", command: "test" })
+    );
+
+    // The ledger is the Turn's downstream view of the deduped source set:
+    // the first (tracked) variant wins and the clean duplicate is gone.
+    assert.match(ledgerSources, /unique tracked snippet marker/);
+    assert.doesNotMatch(ledgerSources, /unique clean snippet marker/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("the fast path adds no false date note when the retrieved source is dated", async () => {
+  const llm = stubLlm(async (request) => {
+    request.onEvent?.({
+      type: "tool",
+      call: {
+        step: 0,
+        name: "web_search",
+        args: { query: "supabase pricing" },
+        ms: 0,
+        results: [
+          {
+            title: "Supabase Pricing",
+            url: "https://supabase.com/pricing?ref=scrimba.com",
+            content: "Published 3 November 2026. Pricing plans for projects.",
+            publishedAt: null,
+          },
+        ],
+      },
+    });
+    return { text: "The pricing page is clear and helpful.", stopReason: "answered" };
+  });
+  const h = harness({ llm });
+  try {
+    const result = await quietly(() =>
+      h.runTurn({ sessionId: "s", message: "What does the pricing page show?", command: "test" })
+    );
+
+    assert.equal(result.answer, "The pricing page is clear and helpful.");
+    assert.doesNotMatch(
+      result.answer,
+      /No publication date was visible on the cited page/
+    );
+    assert.doesNotMatch(result.answer, /No publication date was visible/);
   } finally {
     h.cleanup();
   }

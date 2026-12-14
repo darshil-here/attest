@@ -2,6 +2,7 @@
 // already have from /search, so grounding can grade a full page rather than a
 // snippet without adding a scraping dependency.
 import type { SearchResult } from "./search.js";
+import { canonicalUrl } from "./url.js";
 
 export type FetchedPage = { url: string; text: string | null };
 
@@ -9,7 +10,7 @@ const ENDPOINT = "https://api.tavily.com/extract";
 export const DEFAULT_PER_DOMAIN = 2;
 export const DEFAULT_MAX_PAGES = 6;
 
-/** Dedupe by URL, cap per hostname, then cap total. */
+/** Dedupe by page (canonical URL), cap per hostname, then cap total. */
 export function selectUrls(
   sources: SearchResult[],
   perDomain = DEFAULT_PER_DOMAIN,
@@ -19,16 +20,17 @@ export function selectUrls(
   const seen = new Set<string>();
   const out: string[] = [];
   for (const source of sources) {
-    if (!source.url || seen.has(source.url)) continue;
+    const page = canonicalUrl(source.url);
+    if (!source.url || seen.has(page)) continue;
     let host: string;
     try {
-      host = new URL(source.url).hostname;
+      host = new URL(source.url).hostname.toLowerCase().replace(/^www\./, "");
     } catch {
       continue;
     }
     const used = perHost.get(host) ?? 0;
     if (used >= perDomain) continue;
-    seen.add(source.url);
+    seen.add(page);
     perHost.set(host, used + 1);
     out.push(source.url);
     if (out.length >= max) break;

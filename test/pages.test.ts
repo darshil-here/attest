@@ -26,6 +26,32 @@ test("selectUrls drops exact duplicate URLs", () => {
   assert.equal(new Set(selected).size, selected.length);
 });
 
+test("selectUrls dedupes canonical variants of one page", () => {
+  const variants: SearchResult[] = [
+    { title: "tracked", url: "https://supabase.com/pricing?ref=scrimba.com", content: "x" },
+    { title: "clean", url: "https://supabase.com/pricing", content: "x" },
+    { title: "www http", url: "http://www.supabase.com/pricing", content: "x" },
+    { title: "md", url: "https://supabase.com/pricing.md", content: "x" },
+    { title: "docs", url: "https://supabase.com/docs", content: "x" },
+  ];
+  assert.deepEqual(selectUrls(variants, 10, 10), [
+    "https://supabase.com/pricing?ref=scrimba.com",
+    "https://supabase.com/docs",
+  ]);
+});
+
+test("selectUrls counts www and bare host toward one per-domain cap", () => {
+  const hosts: SearchResult[] = [
+    { title: "a", url: "https://www.example.com/a", content: "x" },
+    { title: "b", url: "https://example.com/b", content: "x" },
+    { title: "c", url: "https://example.com/c", content: "x" },
+  ];
+  assert.deepEqual(selectUrls(hosts, 2, 10), [
+    "https://www.example.com/a",
+    "https://example.com/b",
+  ]);
+});
+
 test("createFetch maps results and failed_results without throwing on a failed URL", async () => {
   const calls: unknown[] = [];
   const original = globalThis.fetch;
