@@ -19,7 +19,6 @@ import {
   type VerifiedStatement,
 } from "./support.js";
 import { createSourceResolver } from "./retrieved.js";
-import { canonicalUrl } from "./url.js";
 
 export type GroundResult = {
   answer: string;
@@ -171,21 +170,9 @@ export async function ground(
     // Evidence is the union of the search snippet and the fetched page. A page
     // fetch can omit a section the snippet contained (or vice versa), and using
     // `pageText ?? content` let a successful fetch hide the snippet that stated
-    // the value. Keyed by page identity, because the answer cites the clean URL
-    // while search may return a tracked variant.
-    const sourceText = (source: EnrichedSource) =>
-      [source.content, source.pageText ?? ""]
-        .filter((part) => part.trim() !== "")
-        .join("\n");
-
-    const byUrl = new Map<string, string>();
-    for (const source of sources) {
-      const key = canonicalUrl(source.url);
-      const previous = byUrl.get(key);
-      const text = sourceText(source);
-      byUrl.set(key, previous ? `${previous}\n${text}` : text);
-    }
-
+    // the value. The resolver owns that union per page (S7b): a statement
+    // cites the clean URL while search may return a tracked variant, and
+    // `textFor` resolves either spelling to the same evidence text.
     const sourceResolver = createSourceResolver(sources);
 
     // A URL the critic wrote that canonicalises to a retrieved page is the same
@@ -207,7 +194,7 @@ export async function ground(
         quote === null &&
         claimMeasures(statement.text).length === 0 &&
         isLeadIn(statement.text);
-      const cited = url ? byUrl.get(canonicalUrl(url)) : undefined;
+      const cited = url ? sourceResolver.textFor(url) : null;
       return {
         text: statement.text,
         url,
@@ -215,7 +202,7 @@ export async function ground(
         supported:
           connective ||
           (url !== null &&
-            cited !== undefined &&
+            cited !== null &&
             checkClaim(statement.text, quote, cited)),
       };
     });
@@ -275,7 +262,7 @@ export async function ground(
     const dated: string[] = [];
     const relative: string[] = [];
     for (const source of sources) {
-      const text = sourceText(source);
+      const text = sourceResolver.textFor(source.url) ?? "";
       const absolute = extractSourceDate(text);
       if (absolute !== null) dated.push(`${source.url} (${absolute})`);
       const ago = relativeDateMention(text);
@@ -307,7 +294,7 @@ export async function ground(
       note,
       sources: sources.map((source) => ({
         url: source.url,
-        text: sourceText(source).slice(0, 4000),
+        text: (sourceResolver.textFor(source.url) ?? "").slice(0, 4000),
       })),
       usage,
     };

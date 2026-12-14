@@ -18,7 +18,6 @@ import { sourcesSection, stripCitations, urlsIn } from "./sources.js";
 import { guardUnverified } from "./unverified.js";
 import { splitSegments } from "./segments.js";
 import { isVerbatimQuote } from "./support.js";
-import { canonicalUrl } from "./url.js";
 
 // Billing language around a price, not part of what the price is for. Dropped
 // before deciding whether a source's number and the value's feature agree.
@@ -160,14 +159,18 @@ export function enforceValueInSources(
 ): FreshValue[] {
   const normalise = (text: string): string =>
     text.toLowerCase().replace(/\s+/g, "");
+  // The resolver owns the canonical-URL → evidence-text association (S7b):
+  // the cited page's text is asked for by reported URL instead of a
+  // hand-built map here. The corpus keeps each source's title beside its
+  // evidence text, as before, for the standalone/identity-word checks.
+  const sourceResolver = createSourceResolver(sources);
   const corpus = normalise(
-    sources.map((source) => `${source.title} ${source.content}`).join("\n")
-  );
-  const byUrl = new Map(
-    sources.map((source) => [
-      canonicalUrl(source.url),
-      `${source.title} ${source.content}`,
-    ])
+    sources
+      .map(
+        (source) =>
+          `${source.title} ${sourceResolver.textFor(source.url) ?? source.content}`
+      )
+      .join("\n")
   );
 
   /** The words that identify what a value measures, not its billing frame. */
@@ -207,9 +210,9 @@ export function enforceValueInSources(
     // A quote that is verbatim in the cited page and names the measure is the
     // strongest evidence: it ties the number to a sentence the source states.
     if (value.quote && value.url) {
-      const cited = byUrl.get(canonicalUrl(value.url));
+      const cited = sourceResolver.textFor(value.url);
       if (
-        cited !== undefined &&
+        cited !== null &&
         isVerbatimQuote(value.quote, cited) &&
         normalise(value.quote).includes(normalise(measure))
       ) {

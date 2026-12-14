@@ -40,6 +40,25 @@ test("keeps the claim when a source states it", () => {
   assert.equal(result.rewritten.length, 0);
 });
 
+test("keeps the claim when only the fetched page text states it", () => {
+  const answer = "Neon's free plan is permanent with no time limit.";
+  const result = guardCalibration(
+    "What are the free tier limits?",
+    answer,
+    [
+      {
+        title: "Docs",
+        url: "https://n.test",
+        content: "Free plan includes 10 GB storage.",
+        pageText: "Neon's free plan is permanent with no time limit.",
+        publishedAt: null,
+      },
+    ]
+  );
+  assert.match(result.answer, /permanent/);
+  assert.equal(result.rewritten.length, 0);
+});
+
 test("rewrites an unsupported claim even when the question asked about expiry", () => {
   const answer = "The free plan never expires.";
   const result = guardCalibration(

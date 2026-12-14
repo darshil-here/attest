@@ -18,7 +18,7 @@ import {
   type ExtractedClaim,
 } from "../src/claims.js";
 import type { Llm, StructuredRequest, Usage } from "../src/llm.js";
-import type { SearchResult } from "../src/search.js";
+import type { EnrichedSource, SearchResult } from "../src/search.js";
 
 const PATH = "data/claims-test.db";
 const IST = "Asia/Kolkata";
@@ -243,13 +243,126 @@ test("extraction drops invented URLs, empty fields and duplicates", async () => 
     SOURCES
   );
 
-  assert.equal(extracted.length, 2);
+  // D3: the invented-URL claim has no retrieved source to verify its quote
+  // or numeric value against, so it is dropped outright — not recorded
+  // with a nulled URL.
+  assert.equal(extracted.length, 1);
   assert.deepEqual(
     extracted.map((c) => c.subject),
-    ["Neon free tier", "Invented"]
+    ["Neon free tier"]
   );
   assert.equal(extracted[0].url, "https://neon.com/pricing");
-  assert.equal(extracted[1].url, null); // the invented URL was stripped
+});
+
+test("D3: a claim whose quote is not verbatim in the evidence text is dropped", async () => {
+  const { claims: extracted } = await extractClaims(
+    stubLlm({
+      claims: [
+        {
+          subject: "Neon free tier",
+          attribute: "storage",
+          value: "10 GB",
+          url: "https://neon.com/pricing",
+          quote: "Neon gives you ten gigabytes of storage for free",
+        },
+      ],
+    }),
+    "Neon gives 10 GB free.",
+    SOURCES
+  );
+
+  assert.deepEqual(extracted, [], "unverified quote must not be recorded (D3)");
+});
+
+test("D3: a claim with no quote is dropped, not recorded with quote null", async () => {
+  const { claims: extracted } = await extractClaims(
+    stubLlm({
+      claims: [
+        {
+          subject: "Neon free tier",
+          attribute: "storage",
+          value: "10 GB",
+          url: "https://neon.com/pricing",
+          quote: null,
+        },
+      ],
+    }),
+    "Neon gives 10 GB free.",
+    SOURCES
+  );
+
+  assert.deepEqual(extracted, []);
+});
+
+test("D3: a numeric value not stated by the quote/source is dropped", async () => {
+  const { claims: extracted } = await extractClaims(
+    stubLlm({
+      claims: [
+        {
+          subject: "Neon free tier",
+          attribute: "storage",
+          value: "99 GB",
+          url: "https://neon.com/pricing",
+          // Verbatim in the source, but it states 10 GB, not 99 GB.
+          quote: "10 GB storage free",
+        },
+      ],
+    }),
+    "Neon gives 99 GB free.",
+    SOURCES
+  );
+
+  assert.deepEqual(extracted, []);
+});
+
+test("a claim quoted verbatim from fetched page text is kept, under the tracked URL", async () => {
+  const sources: EnrichedSource[] = [
+    {
+      title: "Neon",
+      url: "https://neon.com/pricing?ref=tracked",
+      content: "Pricing plans for projects.",
+      pageText: "The free tier includes 10 GB of storage for every project.",
+      publishedAt: null,
+    },
+  ];
+  let capturedInput = "";
+  const capturing: Llm = {
+    structured: async <T>(request: StructuredRequest) => {
+      capturedInput = request.input;
+      return {
+        data: {
+          claims: [
+            {
+              subject: "Neon free tier",
+              attribute: "storage",
+              // The clean canonical URL resolves to the tracked variant.
+              value: "10 GB",
+              url: "https://neon.com/pricing",
+              quote:
+                "The free tier includes 10 GB of storage for every project.",
+            },
+          ],
+        } as T,
+        usage: NO_USAGE,
+      };
+    },
+    turn: async () => {
+      throw new Error("claim extraction does not run a tool loop");
+    },
+  };
+
+  const { claims: extracted } = await extractClaims(
+    capturing,
+    "The free tier includes 10 GB of storage.",
+    sources,
+    "How much storage does the Neon free tier include?"
+  );
+
+  // The extractor must see the fetched page, not just the snippet.
+  assert.match(capturedInput, /10 GB of storage for every project/);
+  assert.equal(extracted.length, 1);
+  assert.equal(extracted[0].url, "https://neon.com/pricing?ref=tracked");
+  assert.equal(extracted[0].value, "10 GB");
 });
 
 test("extraction returns empty for a model that finds no claims", async () => {

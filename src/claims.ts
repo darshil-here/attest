@@ -16,7 +16,16 @@ import { anchorAttribute, SIBLING_CONCEPTS } from "./concepts.js";
 import type { Llm, Usage } from "./llm.js";
 import type { SearchResult } from "./search.js";
 import { createSourceResolver } from "./retrieved.js";
+import { claimMeasures, isVerbatimQuote, quoteStatesClaim } from "./support.js";
 import { clip } from "./text.js";
+
+/**
+ * A source the extractor may grade a claim against: a search snippet, plus
+ * the fetched page text when the Turn fetched one (S7b). On the fast path
+ * no page was fetched, so `pageText` is absent and verification is against
+ * the snippet alone — the evidence actually available on that path.
+ */
+export type ClaimSource = SearchResult & { pageText?: string | null };
 
 export type ExtractedClaim = {
   subject: string;
@@ -89,14 +98,24 @@ const CLAIMS_SCHEMA = {
 };
 
 /**
- * Defensive cleanup: the model can't invent a URL we did not retrieve, can't
- * emit empty fields, and can't repeat the same claim three times. Length caps
- * stop a runaway quote from inflating the ledger, and the attribute is anchored
- * to the question's wording so a sibling concept cannot stand in for it.
+ * Defensive cleanup, now with verbatim verification (F7/S7b, decision D3):
+ * the model can't invent a URL we did not retrieve, can't emit empty
+ * fields, and can't repeat the same claim three times. Length caps stop a
+ * runaway quote from inflating the ledger, and the attribute is anchored to
+ * the question's wording so a sibling concept cannot stand in for it.
+ *
+ * D3: a claim is recorded only when its quote verifies verbatim in the
+ * evidence text of its resolved source (snippet + fetched page, via the
+ * resolver) and every number in its value is stated by that quote. A claim
+ * whose quote is missing or not verbatim, whose URL resolves to no
+ * retrieved page, or whose numeric value the quote does not state is
+ * DROPPED — not recorded with `quote: null` and not recorded as-is. The
+ * ledger is recorded truth for future re-checks; a missing entry is
+ * recoverable, a wrong one is not.
  */
 function sanitise(
   raw: ExtractedClaim[],
-  sources: SearchResult[],
+  sources: ClaimSource[],
   question?: string
 ): ExtractedClaim[] {
   const sourceResolver = createSourceResolver(sources);
@@ -114,6 +133,23 @@ function sanitise(
 
     const url = claim.url ? sourceResolver.resolve(claim.url) : null;
     const quote = claim.quote ? clip(claim.quote, CLAIM_LIMITS.quote) : null;
+
+    // D3: no retrieved source, no quote, a quote that is not verbatim in
+    // that source's evidence text, or a numeric value the quote does not
+    // state — each drops the claim outright. `quoteStatesClaim` over a
+    // verbatim quote also proves the number is stated in the source text,
+    // since the quote is an excerpt of it.
+    if (!url || !quote) continue;
+    const evidenceText = sourceResolver.textFor(url);
+    if (evidenceText === null) continue;
+    if (!isVerbatimQuote(quote, evidenceText)) continue;
+    if (
+      claimMeasures(value).length > 0 &&
+      !quoteStatesClaim(value, quote)
+    ) {
+      continue;
+    }
+
     const key = `${subject}|${attribute}|${value}`.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -132,15 +168,22 @@ function sanitise(
 export async function extractClaims(
   llm: Llm,
   answer: string,
-  sources: SearchResult[],
+  sources: ClaimSource[],
   question?: string,
   signal?: AbortSignal
 ): Promise<{ claims: ExtractedClaim[]; usage: Usage }> {
+  // The extractor grades against the same evidence text `sanitise` verifies
+  // against (S7b): snippet + fetched page per source, via the resolver — so
+  // a fact stated only on a fetched page is extractable and verifiable.
+  const sourceResolver = createSourceResolver(sources);
   const sourceBlock =
     sources.length === 0
       ? "(no sources were retrieved)"
       : sources
-          .map((source, i) => `[${i + 1}] ${source.title}\nURL: ${source.url}\n${source.content}`)
+          .map(
+            (source, i) =>
+              `[${i + 1}] ${source.title}\nURL: ${source.url}\n${sourceResolver.textFor(source.url) ?? source.content}`
+          )
           .join("\n\n");
 
   const { data, usage } = await llm.structured<{ claims: ExtractedClaim[] }>({
