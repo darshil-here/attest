@@ -75,6 +75,44 @@ test("no claims means no beliefs block", () => {
   db.close();
 });
 
+test("past the claim cap, the newest beliefs reach the notebook, not the oldest", () => {
+  const db = freshDb();
+  // 15 open claims, oldest first. The notebook caps beliefs at 12, so the
+  // three oldest must be the ones left out — loading-then-slicing the
+  // ascending ledger instead kept belief-00..belief-11 and dropped the newest.
+  for (let i = 0; i < 15; i++) {
+    const n = String(i).padStart(2, "0");
+    saveClaim(db, {
+      sessionId: "s",
+      subject: `Subject ${n}`,
+      attribute: "field",
+      value: `belief-${n}`,
+      url: null,
+      quote: null,
+      observedAt: "2026-11-17T05:00:00.000Z",
+      localDate: "2026-11-17",
+    });
+  }
+
+  const notebook = buildNotebook(
+    { db, sessionId: "s", timeZone: IST },
+    "what do we know?",
+    NOW
+  );
+
+  assert.equal(notebook.claims, 12);
+  assert.match(notebook.text, /belief-14/); // newest survives
+  assert.match(notebook.text, /belief-03/); // oldest of the newest 12
+  assert.doesNotMatch(notebook.text, /belief-02/);
+  assert.doesNotMatch(notebook.text, /belief-00/);
+  // Presentation stays chronological: the oldest kept belief precedes the newest.
+  assert.ok(
+    notebook.text.indexOf("belief-03") < notebook.text.indexOf("belief-14"),
+    "kept beliefs must be presented oldest first"
+  );
+  db.close();
+});
+
 test("claims survive the budget while old turns are dropped", () => {
   const db = freshDb();
   for (let i = 0; i < 30; i++) {

@@ -373,18 +373,28 @@ export function claimsBySubject(
   ).map(toClaim);
 }
 
-/** The current beliefs for a session. This is what a "what do we know now" recall reads. */
+/**
+ * The current beliefs for a session, newest first. This is what a
+ * "what do we know now" recall reads.
+ *
+ * `limit` bounds the selection in SQL (`LIMIT -1` is SQLite's unbounded),
+ * so a caller that only wants the newest few never loads the whole open
+ * ledger to slice it. Omitting it keeps the legacy whole-ledger behaviour
+ * for the few callers that genuinely read every open claim; ordering is
+ * newest-first either way, so `[0]` is the most recently observed belief.
+ */
 export function openClaims(
   db: Database.Database,
-  sessionId: string
+  sessionId: string,
+  limit?: number
 ): Claim[] {
   return (
     db
       .prepare(
         `SELECT * FROM claims
-         WHERE session_id = ? AND valid_until IS NULL ORDER BY id ASC`
+         WHERE session_id = ? AND valid_until IS NULL ORDER BY id DESC LIMIT ?`
       )
-      .all(sessionId) as ClaimRow[]
+      .all(sessionId, limit ?? -1) as ClaimRow[]
   ).map(toClaim);
 }
 

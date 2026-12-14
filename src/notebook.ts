@@ -152,7 +152,11 @@ export function buildNotebook(
   }
 
   // Appended last so the budget trims old turns before current beliefs.
-  const beliefs = openClaims(ctx.db, ctx.sessionId).slice(0, MAX_CLAIMS);
+  // Bounded at the db seam, newest first there; reversed so the block still
+  // reads chronologically (as it did when the ledger was sliced ascending)
+  // and the byte budget, which drops earlier blocks first, sacrifices the
+  // oldest kept belief before the newest.
+  const beliefs = openClaims(ctx.db, ctx.sessionId, MAX_CLAIMS).reverse();
   if (beliefs.length > 0) {
     blocks.push({ text: "Current beliefs recorded in this conversation:" });
     for (const belief of beliefs) blocks.push({ text: claimLine(belief) });
