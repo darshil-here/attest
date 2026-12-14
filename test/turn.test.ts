@@ -793,3 +793,354 @@ test("search always throws: the existing budget fallback shows and the Turn does
     h.cleanup();
   }
 });
+
+// --- S10 / F11: per-session serialization in the Turn interface ----------------
+
+test("concurrent same-session turns serialize: the second observes the first's row and ledger", async () => {
+  const firstStarted = startedGate();
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const log: string[] = [];
+  const notebooks: string[] = [];
+  let modelCalls = 0;
+  let claimCalls = 0;
+  const texts = ["First answer.", "Second answer.", "Third answer."];
+  const llm = stubLlm(
+    async (request) => {
+      const n = ++modelCalls;
+      notebooks.push(
+        request.input.find((m) => m.role === "developer")?.content ?? ""
+      );
+      log.push(`model start ${n}`);
+      if (n === 1) {
+        firstStarted.mark();
+        await firstGate;
+      }
+      request.onEvent?.({
+        type: "tool",
+        call: { step: 0, name: "web_search", args: { query: "neon" }, ms: 0, results: [SOURCE] },
+      });
+      log.push(`model end ${n}`);
+      return { text: texts[n - 1], stopReason: "answered" as const };
+    },
+    async (request) => {
+      if (request.name !== "claim_ledger") return {};
+      const n = ++claimCalls;
+      log.push(`claims start ${n}`);
+      log.push(`claims end ${n}`);
+      return {
+        claims: [
+          {
+            subject: "Neon",
+            attribute: "storage quota",
+            value: n === 1 ? "10 GB" : "20 GB",
+            url: SOURCE.url,
+            quote: null,
+          },
+        ],
+      };
+    }
+  );
+  const h = harness({ llm });
+  try {
+    const firstEvents = collect();
+    const first = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "How much Neon storage?",
+        onEvent: firstEvents.onEvent,
+        command: "test",
+      })
+    );
+    await firstStarted.started;
+
+    const secondEvents = collect();
+    const second = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "How much Neon storage now?",
+        onEvent: secondEvents.onEvent,
+        command: "test",
+      })
+    );
+    // Synchronously after the call: the second turn has announced its wait
+    // but has not reached the model — it is queued behind the first.
+    assert.deepEqual(log, ["model start 1"]);
+    assert.deepEqual(secondEvents.events[0], {
+      type: "status",
+      stage: "queue",
+      text: "Finishing the previous message first",
+      level: "info",
+    });
+
+    releaseFirst();
+    await Promise.all([first, second]);
+
+    // The whole first turn — model, ledger, conclude — finished before the
+    // second started, so the ledger supersede chain cannot race.
+    assert.deepEqual(log, [
+      "model start 1",
+      "model end 1",
+      "claims start 1",
+      "claims end 1",
+      "model start 2",
+      "model end 2",
+      "claims start 2",
+      "claims end 2",
+    ]);
+    assert.match(notebooks[1], /How much Neon storage\?/, "second notebook missed the first question");
+    assert.match(notebooks[1], /First answer\./, "second notebook missed the first answer");
+    assert.deepEqual(
+      recentTurns(h.db, "s", 10).map((r) => r.role),
+      ["user", "assistant", "user", "assistant"]
+    );
+    const open = openClaims(h.db, "s");
+    assert.equal(open.length, 1, "the second value should supersede the first");
+    assert.equal(open[0].value, "20 GB");
+    assert.ok(
+      !firstEvents.events.some((e) => e.type === "status" && e.stage === "queue"),
+      "the turn that went first must not report a wait"
+    );
+
+    // A turn started after the queue drained waits for nobody: the settled
+    // tail was cleaned up, so no spurious queue status.
+    const thirdEvents = collect();
+    await quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "And now?",
+        onEvent: thirdEvents.onEvent,
+        command: "test",
+      })
+    );
+    assert.ok(
+      !thirdEvents.events.some((e) => e.type === "status" && e.stage === "queue"),
+      "a sequential follow-up turn must not report a queue wait"
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("different-session turns still overlap", async () => {
+  const firstStarted = startedGate();
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const log: string[] = [];
+  let modelCalls = 0;
+  const h = harness({
+    llm: stubLlm(async () => {
+      const n = ++modelCalls;
+      log.push(`model start ${n}`);
+      if (n === 1) {
+        firstStarted.mark();
+        await firstGate;
+      }
+      log.push(`model end ${n}`);
+      return { text: `Answer ${n}.`, stopReason: "answered" as const };
+    }),
+  });
+  try {
+    const first = quietly(() =>
+      h.runTurn({ sessionId: "a", message: "One?", command: "test" })
+    );
+    await firstStarted.started;
+
+    const secondEvents = collect();
+    let secondSettled = false;
+    const second = quietly(() =>
+      h.runTurn({
+        sessionId: "b",
+        message: "Two?",
+        onEvent: secondEvents.onEvent,
+        command: "test",
+      })
+    ).then((result) => {
+      secondSettled = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(secondSettled, true, "session b must finish while session a is gated");
+    assert.deepEqual(log, ["model start 1", "model start 2", "model end 2"]);
+    assert.ok(
+      !secondEvents.events.some((e) => e.type === "status" && e.stage === "queue"),
+      "a different session must not wait"
+    );
+
+    releaseFirst();
+    await Promise.all([first, second]);
+    assert.deepEqual(log, ["model start 1", "model start 2", "model end 2", "model end 1"]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("aborting the first same-session turn releases the queued second", async () => {
+  const gate = startedGate();
+  let modelCalls = 0;
+  const h = harness({
+    llm: stubLlm(async (request) => {
+      modelCalls++;
+      if (modelCalls === 1) {
+        gate.mark();
+        return untilAborted(request.signal);
+      }
+      return { text: "Second answer.", stopReason: "answered" as const };
+    }),
+  });
+  try {
+    const controller = new AbortController();
+    const firstEvents = collect();
+    const first = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "First?",
+        onEvent: firstEvents.onEvent,
+        command: "test",
+        signal: controller.signal,
+      })
+    );
+    await gate.started;
+
+    const secondEvents = collect();
+    const second = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "Second?",
+        onEvent: secondEvents.onEvent,
+        command: "test",
+      })
+    );
+    assert.equal(modelCalls, 1, "the second turn started before the first settled");
+
+    controller.abort();
+    await assert.rejects(first, isAbortError);
+    const result = await second;
+
+    assert.equal(result.answer, "Second answer.");
+    assert.equal(modelCalls, 2);
+    assert.ok(!firstEvents.events.some((e) => e.type === "done"));
+    assert.ok(
+      secondEvents.events.some((e) => e.type === "status" && e.stage === "queue"),
+      "the released turn should have reported its wait"
+    );
+    assert.deepEqual(
+      recentTurns(h.db, "s", 10).map((r) => r.role),
+      ["user", "user", "assistant"],
+      "the aborted turn left only its user row; the second turn completed"
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a failing first same-session turn releases the queued second", async () => {
+  const gate = startedGate();
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => (releaseFirst = resolve));
+  let modelCalls = 0;
+  const h = harness({
+    llm: stubLlm(async () => {
+      modelCalls++;
+      if (modelCalls === 1) {
+        gate.mark();
+        await firstGate;
+        throw new Error("model exploded");
+      }
+      return { text: "Second answer.", stopReason: "answered" as const };
+    }),
+  });
+  try {
+    const first = quietly(() =>
+      h.runTurn({ sessionId: "s", message: "First?", command: "test" })
+    );
+    await gate.started;
+    const second = quietly(() =>
+      h.runTurn({ sessionId: "s", message: "Second?", command: "test" })
+    );
+    assert.equal(modelCalls, 1, "the second turn started before the first settled");
+
+    releaseFirst();
+    await assert.rejects(first, /model exploded/);
+    const result = await second;
+
+    assert.equal(result.answer, "Second answer.");
+    assert.deepEqual(
+      recentTurns(h.db, "s", 10).map((r) => r.role),
+      ["user", "user", "assistant"]
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("aborting a queued turn neither runs it nor breaks the chain behind it", async () => {
+  const gate = startedGate();
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => (releaseFirst = resolve));
+  let modelCalls = 0;
+  const h = harness({
+    llm: stubLlm(async () => {
+      modelCalls++;
+      if (modelCalls === 1) {
+        gate.mark();
+        await firstGate;
+        return { text: "First answer.", stopReason: "answered" as const };
+      }
+      return { text: "Third answer.", stopReason: "answered" as const };
+    }),
+  });
+  try {
+    const first = quietly(() =>
+      h.runTurn({ sessionId: "s", message: "First?", command: "test" })
+    );
+    await gate.started;
+
+    const controller = new AbortController();
+    let secondSettled = false;
+    const second = quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "Second?",
+        command: "test",
+        signal: controller.signal,
+      })
+    ).then(
+      (result) => {
+        secondSettled = true;
+        return result;
+      },
+      (err: unknown) => {
+        secondSettled = true;
+        throw err;
+      }
+    );
+    const third = quietly(() =>
+      h.runTurn({ sessionId: "s", message: "Third?", command: "test" })
+    );
+
+    controller.abort();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    // The queued abort is only noticed once the first turn settles (see the
+    // queue in createTurn); until then the third turn is still chained
+    // behind the first, so nothing can overtake it.
+    assert.equal(secondSettled, false);
+    assert.equal(modelCalls, 1);
+
+    releaseFirst();
+    await assert.rejects(second, isAbortError);
+    const thirdResult = await third;
+    await first;
+
+    assert.equal(thirdResult.answer, "Third answer.");
+    assert.equal(modelCalls, 2, "the aborted queued turn must never reach the model");
+    assert.deepEqual(
+      recentTurns(h.db, "s", 10).map((r) => r.role),
+      ["user", "assistant", "user", "assistant"],
+      "the aborted queued turn wrote no rows; first and third completed in order"
+    );
+  } finally {
+    h.cleanup();
+  }
+});

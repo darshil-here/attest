@@ -116,9 +116,6 @@ const squash = (text: string, max: number): string => {
 };
 
 export function createApp(deps: AppDeps): Server {
-  // Same-session requests run one after another; different sessions overlap.
-  const lastRun = new Map<string, Promise<unknown>>();
-
   async function chat(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const { sessionId, message } = parseChatBody(await readJson(req));
 
@@ -144,53 +141,40 @@ export function createApp(deps: AppDeps): Server {
       if (!res.destroyed && !res.writableEnded) res.write(": ping\n\n");
     }, 15_000);
 
-    const previous = lastRun.get(sessionId);
-    const run = (async () => {
-      if (previous) {
-        send("status", {
-          stage: "queue",
-          level: "info",
-          text: "Finishing the previous message first",
-        });
-        await previous.catch(() => {});
-      }
-      if (controller.signal.aborted) return;
-
-      try {
-        await deps.runTurn({
-          sessionId,
-          message,
-          signal: controller.signal,
-          command: "npm run web",
-          onEvent: (event: RunEvent) => {
-            if (event.type === "status") {
-              send("status", {
-                stage: event.stage,
-                text: event.text,
-                level: event.level,
-              });
-            } else if (event.type === "delta") {
-              send("delta", { text: event.text });
-            } else {
-              send("done", {
-                answerKind: event.answerKind,
-                stopReason: event.stopReason,
-                ms: event.ms,
-              });
-            }
-          },
-        });
-      } catch (err) {
-        if (controller.signal.aborted) return;
+    // Same-session serialization is the Turn's job (S10/F11): a request for a
+    // busy session waits inside runTurn — which emits the `queue` status —
+    // while other sessions run in parallel. The server only forwards events.
+    try {
+      await deps.runTurn({
+        sessionId,
+        message,
+        signal: controller.signal,
+        command: "npm run web",
+        onEvent: (event: RunEvent) => {
+          if (event.type === "status") {
+            send("status", {
+              stage: event.stage,
+              text: event.text,
+              level: event.level,
+            });
+          } else if (event.type === "delta") {
+            send("delta", { text: event.text });
+          } else {
+            send("done", {
+              answerKind: event.answerKind,
+              stopReason: event.stopReason,
+              ms: event.ms,
+            });
+          }
+        },
+      });
+    } catch (err) {
+      if (!controller.signal.aborted) {
         send("error", {
           message: err instanceof Error ? err.message : String(err),
         });
       }
-    })();
-
-    lastRun.set(sessionId, run);
-    await run;
-    if (lastRun.get(sessionId) === run) lastRun.delete(sessionId);
+    }
 
     finished = true;
     clearInterval(ping);

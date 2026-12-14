@@ -72,6 +72,7 @@ export type RunEvent =
   | {
       type: "status";
       stage:
+        | "queue"
         | "recall"
         | "model"
         | "search"
@@ -137,7 +138,15 @@ export type TurnDeps = {
  * `delta` as soon as the guarded answer is ready, then `done` after the ledger
  * write. The model call is not streamed and the guards rewrite the text, so the
  * guarded answer is the first honest thing to show. Throws on failure; no
- * `done` is emitted. */
+ * `done` is emitted.
+ *
+ * Same-session serialization (S10/F11): calls for one `sessionId` run strictly
+ * one after another, in call order — a later call does not build its notebook
+ * until the earlier call has fully settled (assistant row and ledger included),
+ * so it observes the earlier turn's writes. Calls for different sessions run
+ * in parallel. A call that settles by failing or aborting releases the next
+ * call for its session instead of wedging it. A call forced to wait emits one
+ * `queue` status before it starts. */
 export type RunTurn = (args: {
   sessionId: string;
   message: string;
@@ -157,6 +166,12 @@ export function createTurn(deps: TurnDeps): RunTurn {
   const makeTracer =
     deps.createTracer ??
     ((question: string) => new Tracer(question, settings.tracesDir));
+
+  // S10/F11: the tail of each session's queue — a promise that settles (never
+  // rejects) when the session's latest turn has settled. The queue lives here,
+  // at the Turn interface, so every caller gets same-session serialization
+  // instead of only the web server.
+  const tails = new Map<string, Promise<void>>();
 
   /**
    * Post-answer claim recording. This is pipeline code, not a second tool: the
@@ -723,41 +738,83 @@ export function createTurn(deps: TurnDeps): RunTurn {
     }
   }
 
-  return async (args) => {
-    const started = performance.now();
-    const ctx: SessionContext = {
-      db,
-      sessionId: args.sessionId,
-      timeZone,
-    };
-    let answerSent = false;
-    const result = await turn(args.message, ctx, {
-      emit: (event) => {
-        if (event.type === "delta") answerSent = true;
-        args.onEvent?.(event);
-      },
-      signal: args.signal,
-      command: args.command,
-    });
-    const ms = Math.round(performance.now() - started);
+  return (args) => {
+    const previous = tails.get(args.sessionId);
+    // This turn's tail, registered before the turn starts running — so the
+    // queue is already correct for a call made re-entrantly from an onEvent
+    // hook during this turn's first synchronous segment. The tail resolves
+    // (never rejects) in the `finally` below, on every settlement path.
+    let releaseTail!: () => void;
+    const tail = new Promise<void>((resolve) => (releaseTail = resolve));
+    tails.set(args.sessionId, tail);
 
-    // S5: an abort that lands as the turn finishes must not be reported as a
-    // completed answer. (The assistant row is already written by conclude;
-    // the checkpoints inside the turn are what keep it unwritten when the
-    // abort lands during any phase.)
-    args.signal?.throwIfAborted();
+    const run = (async () => {
+      try {
+        if (previous) {
+          args.onEvent?.({
+            type: "status",
+            stage: "queue",
+            text: "Finishing the previous message first",
+            level: "info",
+          });
+          // `previous` resolves on the earlier turn's completion, failure,
+          // or abort alike, so awaiting it needs no catch and a failed or
+          // aborted predecessor can never wedge this turn.
+          await previous;
+        }
+        // Aborted while waiting (or before starting): settle without doing
+        // any work — no notebook, no user row. A queued abort is only
+        // noticed when the predecessor settles; settling this turn earlier
+        // would break the chain for turns queued behind it, which must still
+        // wait out the predecessor this turn stood behind.
+        args.signal?.throwIfAborted();
 
-    // Budget and re-check paths answer without a ledger, so they reach here
-    // without a delta. The normal path already emitted its answer above.
-    if (!answerSent && result.answer.trim() !== "") {
-      args.onEvent?.({ type: "delta", text: result.answer });
-    }
-    args.onEvent?.({
-      type: "done",
-      answerKind: result.answerKind,
-      stopReason: result.stopReason,
-      ms,
-    });
-    return { ...result, ms };
+        const started = performance.now();
+        const ctx: SessionContext = {
+          db,
+          sessionId: args.sessionId,
+          timeZone,
+        };
+        let answerSent = false;
+        const result = await turn(args.message, ctx, {
+          emit: (event) => {
+            if (event.type === "delta") answerSent = true;
+            args.onEvent?.(event);
+          },
+          signal: args.signal,
+          command: args.command,
+        });
+        const ms = Math.round(performance.now() - started);
+
+        // S5: an abort that lands as the turn finishes must not be reported
+        // as a completed answer. (The assistant row is already written by
+        // conclude; the checkpoints inside the turn are what keep it
+        // unwritten when the abort lands during any phase.)
+        args.signal?.throwIfAborted();
+
+        // Budget and re-check paths answer without a ledger, so they reach
+        // here without a delta. The normal path already emitted it above.
+        if (!answerSent && result.answer.trim() !== "") {
+          args.onEvent?.({ type: "delta", text: result.answer });
+        }
+        args.onEvent?.({
+          type: "done",
+          answerKind: result.answerKind,
+          stopReason: result.stopReason,
+          ms,
+        });
+        return { ...result, ms };
+      } finally {
+        // Release the next queued turn, whatever happened here. Cleanup runs
+        // before `run` settles for the caller, so a caller that starts its
+        // next turn straight after awaiting this one finds no stale entry
+        // (and reports no spurious queue wait). The identity check keeps a
+        // settled session's tail from deleting a newer turn's entry, so the
+        // map cannot grow without bound.
+        if (tails.get(args.sessionId) === tail) tails.delete(args.sessionId);
+        releaseTail();
+      }
+    })();
+    return run;
   };
 }
