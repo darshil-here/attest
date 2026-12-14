@@ -139,3 +139,82 @@ test("last Tuesday keeps its own label over the bare weekday match", () => {
     { label: "last Tuesday", date: "2026-11-10" },
   ]);
 });
+
+test("a weekday inside a domain, URL, email or hyphenated token is not a date reference", () => {
+  const texts = [
+    "compare Monday.com and ClickUp pricing",
+    "what is monday.com pricing?",
+    "compare Friday.com and Saturday.com",
+    "check www.monday.com/pricing",
+    "check https://monday.com/pricing",
+    "compare the Mon.com pricing",
+    "email monday@example.com about pricing",
+    "go to example.com/monday for pricing",
+    "my monday-board view is broken",
+    "my sat-nav app pricing",
+    // Already safe via \b (underscore and trailing letters are word
+    // characters); pinned so the domain fix does not regress them.
+    "the monday_crm tool pricing",
+    "Mondayish pricing?",
+  ];
+  for (const text of texts) {
+    assert.deepEqual(parseDateRefs(text, NOV_17_IST, IST), [], text);
+  }
+});
+
+test("a weekday beside sentence punctuation is still a date reference", () => {
+  const cases: Array<[string, string, string]> = [
+    ["what did I ask on Monday?", "Monday", "2026-11-16"],
+    ["what did I ask on Monday.", "Monday", "2026-11-16"],
+    ["what did I ask on Mon?", "Mon", "2026-11-16"],
+    ["On Monday, we discussed pricing", "Monday", "2026-11-16"],
+    ["On Monday's standup we discussed pricing", "Monday", "2026-11-16"],
+    ["what did I ask on Tuesday?", "Tuesday", "2026-11-17"],
+  ];
+  for (const [text, label, date] of cases) {
+    assert.deepEqual(parseDateRefs(text, NOV_17_IST, IST), [{ label, date }], text);
+  }
+});
+
+test("a domain weekday beside a real reference adds nothing to it", () => {
+  assert.deepEqual(
+    parseDateRefs("Has Monday.com pricing changed since last Tuesday?", NOV_17_IST, IST),
+    [{ label: "last Tuesday", date: "2026-11-10" }]
+  );
+});
+
+test("today or yesterday inside a domain, URL, email or hyphenated token is not a date reference", () => {
+  const texts = [
+    "compare today.com and yesterday.com pricing",
+    "what is today.com pricing?",
+    "check www.today.com/pricing",
+    "check https://yesterday.com/pricing",
+    "email today@example.com about pricing",
+    "email yesterday@example.com about pricing",
+    "go to example.com/today for pricing",
+    "go to example.com/yesterday for pricing",
+    "my today-board view is broken",
+    "my yesterday-app pricing",
+    // Already safe via \b (underscore and trailing letters are word
+    // characters); pinned so the guard does not regress them.
+    "the today_crm tool pricing",
+    "todayish pricing?",
+  ];
+  for (const text of texts) {
+    assert.deepEqual(parseDateRefs(text, NOV_17_IST, IST), [], text);
+  }
+});
+
+test("today and yesterday beside sentence punctuation still resolve", () => {
+  const cases: Array<[string, string, string]> = [
+    ["what am I asking today?", "today", "2026-11-17"],
+    ["what did I ask today.", "today", "2026-11-17"],
+    ["today, we discussed pricing", "today", "2026-11-17"],
+    ["what did I ask yesterday?", "yesterday", "2026-11-16"],
+    ["Yesterday, we discussed pricing", "Yesterday", "2026-11-16"],
+    ["yesterday's results were discussed", "yesterday", "2026-11-16"],
+  ];
+  for (const [text, label, date] of cases) {
+    assert.deepEqual(parseDateRefs(text, NOV_17_IST, IST), [{ label, date }], text);
+  }
+});

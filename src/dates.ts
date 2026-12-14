@@ -187,33 +187,55 @@ export function parseDateRefs(
     }
   );
 
-  scan(/\btoday\b/gi, (m) => ({ label: m[0], date: today }));
+  // "today"/"yesterday" and both weekday scans below reject a word glued to
+  // token-internal punctuation ('.', '-', '/', '@', '#'): those joins are \b
+  // boundaries, so without the guard "today.com", "www.today.com",
+  // "today@example.com", "example.com/yesterday" and "today-board" (like
+  // "Monday.com" for the weekdays) would read as the word named standalone.
+  // The trailing guard needs a letter/digit after the joiner, so sentence
+  // punctuation still counts ("today.", "yesterday,", "yesterday's results").
+  scan(/(?<![.\-/@#])\btoday\b(?![.\-/@#][A-Za-z0-9])/gi, (m) => ({
+    label: m[0],
+    date: today,
+  }));
 
-  scan(/\byesterday\b/gi, (m) => ({
+  scan(/(?<![.\-/@#])\byesterday\b(?![.\-/@#][A-Za-z0-9])/gi, (m) => ({
     label: m[0],
     date: addDays(today, -1),
   }));
 
   // "last Tuesday" on a Tuesday means seven days ago, not today.
-  scan(new RegExp(`\\blast\\s+(${WEEKDAY_PATTERN})\\b`, "gi"), (m) => {
-    const target = WEEKDAY_INDEX[m[1].slice(0, 3).toLowerCase()];
-    if (target === undefined) return null;
-    const delta = (weekdayOf(today) - target + 7) % 7 || 7;
-    return { label: m[0], date: addDays(today, -delta) };
-  });
+  scan(
+    new RegExp(
+      `(?<![.\\-/@#])\\blast\\s+(${WEEKDAY_PATTERN})\\b(?![.\\-/@#][A-Za-z0-9])`,
+      "gi"
+    ),
+    (m) => {
+      const target = WEEKDAY_INDEX[m[1].slice(0, 3).toLowerCase()];
+      if (target === undefined) return null;
+      const delta = (weekdayOf(today) - target + 7) % 7 || 7;
+      return { label: m[0], date: addDays(today, -delta) };
+    }
+  );
 
   // A bare weekday ("On Monday...") is the most recent past occurrence.
   // Placed after `last <weekday>` so the longer label wins the index sort.
-  scan(new RegExp(`\\b(${WEEKDAY_PATTERN})\\b`, "gi"), (m) => {
-    // "last Tuesday" is already handled above with a 7-day minimum. Its bare
-    // match resolves to a different date, so dedupe by date would not catch it.
-    const before = text.slice(Math.max(0, m.index - 5), m.index).toLowerCase();
-    if (/\blast\s+$/.test(before)) return null;
-    const target = WEEKDAY_INDEX[m[1].slice(0, 3).toLowerCase()];
-    if (target === undefined) return null;
-    const delta = (weekdayOf(today) - target + 7) % 7;
-    return { label: m[0], date: addDays(today, -delta) };
-  });
+  scan(
+    new RegExp(
+      `(?<![.\\-/@#])\\b(${WEEKDAY_PATTERN})\\b(?![.\\-/@#][A-Za-z0-9])`,
+      "gi"
+    ),
+    (m) => {
+      // "last Tuesday" is already handled above with a 7-day minimum. Its bare
+      // match resolves to a different date, so dedupe by date would not catch it.
+      const before = text.slice(Math.max(0, m.index - 5), m.index).toLowerCase();
+      if (/\blast\s+$/.test(before)) return null;
+      const target = WEEKDAY_INDEX[m[1].slice(0, 3).toLowerCase()];
+      if (target === undefined) return null;
+      const delta = (weekdayOf(today) - target + 7) % 7;
+      return { label: m[0], date: addDays(today, -delta) };
+    }
+  );
 
   const seen = new Set<string>();
   return found
