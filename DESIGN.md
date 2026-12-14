@@ -76,7 +76,7 @@ Timings measured on my machine before this cleanup:
 ## Weaknesses & another week
 
 - **Regex routing:** An unusual way of asking *"has this changed?"* can miss the pattern and fall through to normal search. With another week, I'd benchmark a lightweight intent classifier against the regex before replacing it, since the regex costs nothing.
-- **Exact-match entity names:** Spelling variants of a fact name, capitals, punctuation, spacing, and word order, now resolve to the same fact through normalised keys stored in the database (schema v4, upgraded automatically). `"Postgres"` and `"Postgres hosting"` stay separate on purpose. They are different word sets, and we do not guess at meaning.
+- **Fact-name matching:** Spelling variants of a fact name, capitals, punctuation, spacing, and word order, now resolve to the same fact through normalised keys stored in the database (schema v4, upgraded automatically). `"Postgres"` and `"Postgres hosting"` stay separate on purpose. They are different word sets, and we do not guess at meaning.
 - **Verification latency (~19 s):** Fetching cited pages and running the critic pass is the main bottleneck. I'd parallelize page fetches and benchmark a smaller, faster model for the critic pass.
 - **Quote re-attribution:** A valid number can still be withheld if the critic cites the wrong page when another fetched source actually supports it. I'd add cross-source fallback before dropping a claim.
 - **Noisy live evals:** The live judge depends on whatever Tavily returns that day, so the same code can pass and fail different cases between runs (I read the failing case, not the score). I'd pin saved source snapshots so score changes reflect code changes.
@@ -85,5 +85,5 @@ Timings measured on my machine before this cleanup:
 
 The acceptance suite lives in `eval/cases.ts` (24 cases, including a regression test for every bug fixed above):
 
-- `npm run eval`: Runs the suite offline through the real turn flow, with a stubbed model and search and a prepared memory store, instead of calling inner pieces directly.
+- `npm run eval` — Runs the suite offline through the real turn flow, with a stubbed model and search and a prepared memory store, instead of calling inner pieces directly.
 - `npm run eval:live` — Runs the suite end-to-end against the real model.
