@@ -97,7 +97,7 @@ export type EvalCase = {
 };
 
 const sourceText = (): string =>
-  readFileSync(new URL("../src/agent.ts", import.meta.url), "utf8");
+  readFileSync(new URL("../src/turn.ts", import.meta.url), "utf8");
 
 const turn = (content: string, localDate: string): SeedTurn => ({
   role: "user",

@@ -1,0 +1,271 @@
+// The Turn module tested through its interface: createTurn with stubbed
+// model, search and page fetch, an in-memory DB and a pinned clock. No
+// network, no API keys. Run with: npm test
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { appendTurn, openDb, recentTurns } from "../src/db.js";
+import type { Llm, TurnRequest, Usage } from "../src/llm.js";
+import { Tracer } from "../src/trace.js";
+import { createTurn, type RunEvent, type TurnDeps } from "../src/turn.js";
+
+const NO_USAGE: Usage = { prompt: 0, completion: 0, total: 0 };
+const PINNED_NOW = new Date("2026-11-17T12:00:00.000Z");
+
+/** A model stub: structured calls find no claims; turn does what the test says. */
+function stubLlm(
+  turn: (request: TurnRequest) => Promise<{ text: string; stopReason: "answered" | "budget" }>
+): Llm {
+  return {
+    structured: async <T>() => ({ data: { claims: [] } as T, usage: NO_USAGE }),
+    turn,
+  };
+}
+
+/** Run a turn without the Tracer narrating every step to the test output. */
+async function quietly<T>(run: () => Promise<T>): Promise<T> {
+  const original = console.log;
+  console.log = () => {};
+  try {
+    return await run();
+  } finally {
+    console.log = original;
+  }
+}
+
+function harness(overrides: Partial<TurnDeps> = {}) {
+  const db = openDb(":memory:");
+  const tracesDir = mkdtempSync(join(tmpdir(), "turn-test-"));
+  const deps: TurnDeps = {
+    llm: stubLlm(async () => ({ text: "The answer is ready.", stopReason: "answered" })),
+    search: async () => [],
+    fetchPages: async () => [],
+    db,
+    timeZone: "UTC",
+    settings: {
+      model: "test-model",
+      tracesDir,
+      maxSteps: 5,
+      maxRecheckSearches: 12,
+      maxPageFetches: 6,
+    },
+    now: () => new Date(PINNED_NOW),
+    ...overrides,
+  };
+  return {
+    db,
+    tracesDir,
+    deps,
+    runTurn: createTurn(deps),
+    cleanup() {
+      db.close();
+      rmSync(tracesDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function collect() {
+  const events: RunEvent[] = [];
+  return { events, onEvent: (event: RunEvent) => events.push(event) };
+}
+
+test("a normal answered turn emits delta before done and records both rows", async () => {
+  const h = harness();
+  try {
+    const { events, onEvent } = collect();
+    const result = await quietly(() =>
+      h.runTurn({ sessionId: "s", message: "Say the answer.", onEvent, command: "test" })
+    );
+
+    assert.equal(result.answer, "The answer is ready.");
+    assert.equal(result.stopReason, "answered");
+    assert.equal(result.answerKind, "model");
+
+    const deltaAt = events.findIndex((e) => e.type === "delta");
+    const doneAt = events.findIndex((e) => e.type === "done");
+    assert.ok(deltaAt >= 0, "no delta event");
+    assert.ok(doneAt > deltaAt, "done must follow delta");
+    const delta = events[deltaAt];
+    assert.ok(delta.type === "delta" && delta.text === "The answer is ready.");
+    const done = events[doneAt];
+    assert.ok(
+      done.type === "done" && done.stopReason === "answered" && done.answerKind === "model"
+    );
+
+    const rows = recentTurns(h.db, "s", 10);
+    assert.deepEqual(
+      rows.map((r) => [r.role, r.content]),
+      [
+        ["user", "Say the answer."],
+        ["assistant", "The answer is ready."],
+      ]
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a budget stop answers with the fallback text and records no assistant row", async () => {
+  const h = harness({
+    llm: stubLlm(async () => ({ text: "", stopReason: "budget" })),
+  });
+  try {
+    const { events, onEvent } = collect();
+    const result = await quietly(() =>
+      h.runTurn({ sessionId: "s", message: "Search forever.", onEvent, command: "test" })
+    );
+
+    assert.equal(result.stopReason, "budget");
+    assert.equal(result.answerKind, "fallback");
+    assert.equal(
+      result.answer,
+      "I stopped after 5 steps without an answer. " +
+        "Searches run: none. " +
+        "Narrow the question or ask for one part at a time."
+    );
+
+    const delta = events.find((e) => e.type === "delta");
+    const done = events.find((e) => e.type === "done");
+    assert.ok(delta?.type === "delta" && delta.text === result.answer, "no delta event");
+    assert.ok(
+      done?.type === "done" && done.stopReason === "budget" && done.answerKind === "fallback",
+      "no done event with budget/fallback"
+    );
+    assert.ok(
+      events.indexOf(delta) < events.indexOf(done),
+      "delta must arrive before done"
+    );
+
+    const rows = recentTurns(h.db, "s", 10);
+    assert.deepEqual(
+      rows.map((r) => r.role),
+      ["user"],
+      "a fallback answer is shown but must not become conversation"
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a re-check naming a date with no recorded facts skips to the ordinary path", async () => {
+  let turnCalls = 0;
+  const h = harness({
+    llm: stubLlm(async () => {
+      turnCalls++;
+      return { text: "There is no record for that date.", stopReason: "answered" };
+    }),
+  });
+  try {
+    const { events, onEvent } = collect();
+    const result = await quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "Is your answer from 3 November still correct?",
+        onEvent,
+        command: "test",
+      })
+    );
+
+    const skipped = events.find(
+      (e) =>
+        e.type === "status" &&
+        e.stage === "recheck" &&
+        /No facts recorded on 2026-11-03/.test(e.text)
+    );
+    assert.ok(skipped, "expected a re-check skipped status event");
+    assert.equal(turnCalls, 1, "the ordinary model path should answer");
+    assert.equal(result.answer, "There is no record for that date.");
+    assert.equal(result.stopReason, "answered");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("the notebook handed to the model does not contain the current message", async () => {
+  let captured: TurnRequest | undefined;
+  const h = harness({
+    llm: stubLlm(async (request) => {
+      captured = request;
+      return { text: "Tokyo is nine hours ahead of UTC.", stopReason: "answered" };
+    }),
+  });
+  try {
+    const ctx = { db: h.db, sessionId: "s", timeZone: "UTC" };
+    const earlier = new Date("2026-11-16T12:00:00.000Z");
+    appendTurn(ctx, "user", "earlier question about trains", earlier);
+    appendTurn(ctx, "assistant", "earlier answer about trains", earlier);
+
+    await quietly(() =>
+      h.runTurn({
+        sessionId: "s",
+        message: "What is the current time in Tokyo?",
+        command: "test",
+      })
+    );
+
+    assert.ok(captured, "the model was never called");
+    const developer = captured.input.find((m) => m.role === "developer");
+    const user = captured.input.find((m) => m.role === "user");
+    assert.ok(developer, "no notebook developer message");
+    assert.match(developer.content, /earlier question about trains/);
+    assert.doesNotMatch(
+      developer.content,
+      /current time in Tokyo/,
+      "notebook must be built before the current message is appended"
+    );
+    assert.equal(user?.content, "What is the current time in Tokyo?");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("the flushed trace final content equals the returned answer", async () => {
+  const h = harness();
+  try {
+    // An explicit tracer factory, pointed at this test's tmpdir.
+    const runTurn = createTurn({
+      ...h.deps,
+      createTracer: (question) => new Tracer(question, h.tracesDir),
+    });
+    const result = await quietly(() =>
+      runTurn({ sessionId: "s", message: "Say the answer.", command: "test" })
+    );
+
+    const files = readdirSync(h.tracesDir).filter((f) => f.endsWith(".jsonl"));
+    assert.equal(files.length, 1, "expected exactly one trace file");
+    const lines = readFileSync(join(h.tracesDir, files[0]), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const final = lines.find((line) => line.type === "final");
+    assert.ok(final, "no final event in the trace");
+    assert.equal(final.content, result.answer);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("deps defaults: wall-clock now and the default tracer both work", async () => {
+  const h = harness({ now: undefined });
+  try {
+    const before = new Date().toISOString().slice(0, 10);
+    const result = await quietly(() =>
+      h.runTurn({ sessionId: "s", message: "Say the answer.", command: "test" })
+    );
+    const after = new Date().toISOString().slice(0, 10);
+
+    assert.equal(result.answer, "The answer is ready.");
+    const rows = recentTurns(h.db, "s", 10);
+    assert.equal(rows.length, 2);
+    assert.ok(
+      [before, after].includes(rows[0].localDate),
+      `user row dated ${rows[0].localDate}, expected today (${before})`
+    );
+    const files = readdirSync(h.tracesDir).filter((f) => f.endsWith(".jsonl"));
+    assert.equal(files.length, 1, "the default tracer should write under tracesDir");
+  } finally {
+    h.cleanup();
+  }
+});
