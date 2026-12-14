@@ -22,6 +22,7 @@ import { selectUrls, type FetchedPage } from "./pages.js";
 import { extractSourceDate, relativeDateMention } from "./source-date.js";
 import { ground, needsGrounding } from "./critic.js";
 import { sourcesSection, stripCitations, urlsIn } from "./sources.js";
+import { canonicalUrl, samePage } from "./url.js";
 import { guardScope } from "./scope.js";
 import { guardCalibration } from "./calibration.js";
 import { expandInlineTables } from "./markdown.js";
@@ -408,7 +409,7 @@ export function createTurn(deps: TurnDeps): RunTurn {
       }
 
       const sources: SearchResult[] = [];
-      const seenUrls = new Set<string>();
+      const seenPages = new Set<string>();
       const searches: string[] = [];
       let modelCalls = 0;
 
@@ -444,8 +445,9 @@ export function createTurn(deps: TurnDeps): RunTurn {
           tracer.log(`[result] ${call.results.length} hits`);
 
           for (const found of call.results) {
-            if (seenUrls.has(found.url)) continue;
-            seenUrls.add(found.url);
+            const page = canonicalUrl(found.url);
+            if (seenPages.has(page)) continue;
+            seenPages.add(page);
             sources.push(found);
           }
         },
@@ -491,11 +493,11 @@ export function createTurn(deps: TurnDeps): RunTurn {
         // Judge freshness against the page the answer actually cites: a dated
         // page elsewhere in the result set does not date this claim, and a page
         // showing only "Updated: 18 hours ago" has no visible publication date.
-        const cited = [...answer.matchAll(/https?:\/\/[^\s)\]|,]+/g)].map(
-          (match) => match[0]
-        );
+        const cited = urlsIn(answer);
         const judged = cited.length
-          ? rankedSources.filter((source) => cited.includes(source.url))
+          ? rankedSources.filter((source) =>
+              cited.some((url) => samePage(url, source.url))
+            )
           : rankedSources;
         const hasDate = judged.some(
           (source) =>
@@ -537,7 +539,8 @@ export function createTurn(deps: TurnDeps): RunTurn {
         );
         const pages = await fetchPages(urls);
         const enriched: EnrichedSource[] = rankedSources.map((source) => {
-          const pageText = pages.find((p) => p.url === source.url)?.text ?? null;
+          const pageText =
+            pages.find((p) => samePage(p.url, source.url))?.text ?? null;
           const text = `${source.content}\n${pageText ?? ""}`;
           return {
             ...source,

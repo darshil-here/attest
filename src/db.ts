@@ -252,6 +252,55 @@ export function datesWithTurns(
     .map((row) => (row as { local_date: string }).local_date);
 }
 
+/** One session's headline facts, before any display formatting. */
+export type SessionSummary = {
+  id: string;
+  firstUser: string | null;
+  latest: string | null;
+  updatedAt: string;
+  turns: number;
+};
+
+type SessionRow = {
+  id: string;
+  first_user: string | null;
+  latest: string | null;
+  updated_at: string;
+  turns: number;
+};
+
+/**
+ * Every session's headline facts, newest activity first: its first user
+ * turn (the title source), its latest turn (the preview source), its last
+ * update instant and its turn count. Callers format these for display.
+ */
+export function listSessions(db: Database.Database): SessionSummary[] {
+  const rows = db
+    .prepare(
+      `SELECT t.session_id AS id,
+              (SELECT content FROM turns
+                WHERE session_id = t.session_id AND role = 'user'
+                ORDER BY id ASC LIMIT 1) AS first_user,
+              (SELECT content FROM turns
+                WHERE session_id = t.session_id
+                ORDER BY id DESC LIMIT 1) AS latest,
+              MAX(t.created_at) AS updated_at,
+              COUNT(*) AS turns
+         FROM turns t
+        GROUP BY t.session_id
+        ORDER BY MAX(t.id) DESC`
+    )
+    .all() as SessionRow[];
+
+  return rows.map((row) => ({
+    id: row.id,
+    firstUser: row.first_user,
+    latest: row.latest,
+    updatedAt: row.updated_at,
+    turns: row.turns,
+  }));
+}
+
 // --- Claim ledger -----------------------------------------------------------
 
 type ClaimRow = {

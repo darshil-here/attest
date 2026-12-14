@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunEvent } from "../src/turn.js";
-import { appendTurn, openDb } from "../src/db.js";
+import { appendTurn, listSessions, openDb } from "../src/db.js";
 import { createApp, type AppDeps } from "../src/server.js";
 
 const db = openDb(":memory:");
@@ -92,6 +92,19 @@ test("lists sessions newest first with title and preview", async () => {
   assert.equal(a.preview, "an answer");
   assert.equal(a.turns, 2);
   assert.equal(a.updatedAt, "2026-11-01T10:00:05.000Z");
+});
+
+test("db listSessions returns raw session summaries newest first", () => {
+  const sessions = listSessions(db);
+  assert.deepEqual(
+    sessions.map((s) => s.id),
+    ["b", "a"]
+  );
+  const a = sessions[1];
+  assert.equal(a.firstUser, "  first\n question  ");
+  assert.equal(a.latest, "an answer");
+  assert.equal(a.updatedAt, "2026-11-01T10:00:05.000Z");
+  assert.equal(a.turns, 2);
 });
 
 test("returns messages oldest first; unknown session is empty", async () => {
