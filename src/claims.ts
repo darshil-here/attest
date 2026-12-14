@@ -15,8 +15,8 @@ import { localDateInTz } from "./dates.js";
 import { anchorAttribute, SIBLING_CONCEPTS } from "./concepts.js";
 import type { Llm, Usage } from "./llm.js";
 import type { SearchResult } from "./search.js";
+import { createSourceResolver } from "./retrieved.js";
 import { clip } from "./text.js";
-import { canonicalUrl } from "./url.js";
 
 export type ExtractedClaim = {
   subject: string;
@@ -99,9 +99,7 @@ function sanitise(
   sources: SearchResult[],
   question?: string
 ): ExtractedClaim[] {
-  const allowedUrls = new Map(
-    sources.map((source) => [canonicalUrl(source.url), source.url])
-  );
+  const sourceResolver = createSourceResolver(sources);
   const seen = new Set<string>();
   const out: ExtractedClaim[] = [];
 
@@ -114,9 +112,7 @@ function sanitise(
     const value = clip(claim.value ?? "", CLAIM_LIMITS.value);
     if (!subject || !attribute || !value) continue;
 
-    const url = claim.url
-      ? allowedUrls.get(canonicalUrl(claim.url)) ?? null
-      : null;
+    const url = claim.url ? sourceResolver.resolve(claim.url) : null;
     const quote = claim.quote ? clip(claim.quote, CLAIM_LIMITS.quote) : null;
     const key = `${subject}|${attribute}|${value}`.toLowerCase();
     if (seen.has(key)) continue;

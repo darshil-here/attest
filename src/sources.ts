@@ -5,6 +5,7 @@
 // page; once the claim is verified, this module lifts the citation out of the
 // prose and renders a short Sources list with human labels. Code never invents
 // a link: a cited page that was not retrieved is dropped.
+import { createSourceResolver } from "./retrieved.js";
 import { clipWithEllipsis } from "./text.js";
 import { canonicalUrl } from "./url.js";
 
@@ -116,16 +117,15 @@ export function sourcesSection(
   cited: string[],
   sources: Array<{ title: string; url: string }>
 ): string {
-  const byPage = new Map<string, { title: string; url: string }>();
-  for (const source of sources) byPage.set(canonicalUrl(source.url), source);
+  const sourceResolver = createSourceResolver(sources);
 
   const seen = new Set<string>();
   const links: string[] = [];
   for (const url of cited) {
     const key = canonicalUrl(url);
     if (seen.has(key)) continue;
-    const source = byPage.get(key);
-    if (source === undefined) continue;
+    const source = sourceResolver.sourceFor(url);
+    if (source === null) continue;
     seen.add(key);
     links.push(`[${sourceLabel(source.title, source.url)}](${source.url})`);
   }

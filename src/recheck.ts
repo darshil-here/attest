@@ -13,6 +13,7 @@ import type { RecheckIntent } from "./detect.js";
 import type { Llm, LlmCall, PromptMessage, StopReason, TurnResult, Usage } from "./llm.js";
 import type { SearchFn, SearchResult } from "./search.js";
 import { clip } from "./text.js";
+import { createSourceResolver } from "./retrieved.js";
 import { sourcesSection, stripCitations, urlsIn } from "./sources.js";
 import { guardUnverified } from "./unverified.js";
 import { isVerbatimQuote } from "./support.js";
@@ -339,9 +340,7 @@ export async function extractFreshValues(
     signal,
   });
 
-  const allowed = new Map(
-    sources.map((source) => [canonicalUrl(source.url), source.url])
-  );
+  const sourceResolver = createSourceResolver(sources);
   const recordedIds = new Set(claims.map((claim) => claim.id));
   const byId = new Map<number, FreshValue>();
 
@@ -353,7 +352,7 @@ export async function extractFreshValues(
       ? {
           description: clip(result.notableChange.description ?? "", CLAIM_LIMITS.value),
           url: result.notableChange.url
-            ? allowed.get(canonicalUrl(result.notableChange.url)) ?? null
+            ? sourceResolver.resolve(result.notableChange.url)
             : null,
           quote: result.notableChange.quote
             ? clip(result.notableChange.quote, CLAIM_LIMITS.quote)
@@ -364,7 +363,7 @@ export async function extractFreshValues(
         }
       : null;
 
-    const url = result.url ? allowed.get(canonicalUrl(result.url)) ?? null : null;
+    const url = result.url ? sourceResolver.resolve(result.url) : null;
     // A change without a retrieved URL is not usable evidence: the module's
     // own constraint says so, and `coversSubject` requires a URL beside a
     // model-stated change. Downgrade in code so the diff, the answer and the
